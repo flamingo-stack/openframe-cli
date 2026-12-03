@@ -2,51 +2,55 @@
 
 Welcome to the documentation for **OpenFrame CLI**.
 
-OpenFrame CLI (`openframe`) is the Go-based command-line tool that bootstraps and manages the lifecycle of the [OpenFrame](https://openframe.ai) platform by [Flamingo](https://flamingo.run).
-
 ## 📚 Table of Contents
 
 ### Getting Started
-- [First Steps](./getting-started/first-steps.md) - What to do right after installing the OpenFrame CLI (`openframe`): the first commands to run and the configuration you'll typically touch
-- [Introduction](./getting-started/introduction.md) - What OpenFrame CLI is and how it bootstraps and manages the OpenFrame platform
-- [Prerequisites](./getting-started/prerequisites.md) - What you need before installing and running the OpenFrame CLI
-- [Quick Start](./getting-started/quick-start.md) - Fast path to getting OpenFrame CLI up and running
-- [How to check the status of your OpenFrame cluster and apps](./getting-started/how-to/check-the-status-of-your-openframe-cluster-and-apps.md) - Confirming whether the cluster is reachable and apps are healthy
-- [How to create a new Kubernetes cluster with OpenFrame CLI](./getting-started/how-to/create-a-new-kubernetes-cluster-with-openframe-cli.md) - Creating a new cluster using the `openframe` command
-- [How to install the OpenFrame platform onto a cluster](./getting-started/how-to/install-the-openframe-platform-onto-a-cluster.md) - Installing ArgoCD plus the app-of-apps onto an existing Kubernetes cluster
-- [How to uninstall OpenFrame and delete a cluster](./getting-started/how-to/uninstall-openframe-and-delete-a-cluster.md) - Tearing down an OpenFrame deployment and its cluster
-- [How to upgrade OpenFrame CLI and its installed apps](./getting-started/how-to/upgrade-openframe-cli-and-its-installed-apps.md) - Updating the `openframe` tool itself and upgrading the installed platform apps
+
+- [Introduction](./getting-started/introduction.md) - **OpenFrame CLI** (`openframe`) is the Go-based command-line tool that bootstraps and manages the full lifecycle of the [OpenFrame](https://openframe.ai) platform
+- [Prerequisites](./getting-started/prerequisites.md) - What you need installed and configured before working with **OpenFrame CLI** (`github.com/flamingo-stack/openframe-cli`)
+- [Quick Start](./getting-started/quick-start.md) - OpenFrame CLI (`openframe`) is the Go-based command-line tool that bootstraps and manages the lifecycle of the OpenFrame platform
+- [First Steps](./getting-started/first-steps.md) - What to do right after installing the OpenFrame CLI (`openframe`): the first things to run and configuration choices you will make
+- [How to Create a Local Kubernetes Cluster](./getting-started/how-to/create-a-local-kubernetes-cluster.md) - Stand up a local Kubernetes cluster ready for the OpenFrame platform
+- [How to Install OpenFrame onto a Cluster](./getting-started/how-to/install-openframe-onto-a-cluster.md) - Installing the OpenFrame platform onto a cluster
+- [How to Check OpenFrame Application Status](./getting-started/how-to/check-openframe-application-status.md) - Checking the status of a running OpenFrame application
+- [How to Uninstall OpenFrame and Clean Up Clusters](./getting-started/how-to/uninstall-openframe-and-clean-up-clusters.md) - Removing the OpenFrame application from a cluster, deleting a cluster, and reclaiming disk space
+- [How to Upgrade and Self-Update the OpenFrame CLI](./getting-started/how-to/upgrade-and-self-update-the-openframe-cli.md) - Checking the installed `openframe` CLI binary for a newer release, updating it in place, and rolling back if needed
 
 ### Development
-- [Development](./development/README.md) - Entry point for anyone working on the OpenFrame CLI source code
-- [Architecture Overview](./development/architecture/README.md) - How OpenFrame CLI provisions Kubernetes clusters and deploys the OpenFrame platform
-- [Contributing Guidelines](./development/contributing/guidelines.md) - How to propose changes to the OpenFrame CLI
-- [Security](./development/security/README.md) - How the CLI handles authentication, secrets, and input validation
-- [Local Development](./development/setup/local-development.md) - Cloning, building, running, and debugging `openframe-cli` locally (including with k3d)
-- [Environment Setup](./development/setup/environment.md) - Setting up a local development environment for the OpenFrame CLI
-- [Testing](./development/testing/README.md) - Testing approach for the Go service, which has no downstream consumers or upstream internal dependencies recorded in the org
+
+- [Architecture Overview](./development/architecture/README.md) - OpenFrame CLI (`openframe`) is the Go-based command-line tool that provisions Kubernetes clusters and deploys the OpenFrame platform
+- [Contributing Guidelines](./development/contributing/guidelines.md) - OpenFrame CLI (`openframe`) is the Go-based command-line tool that provisions Kubernetes clusters (locally via k3d, or in the cloud via GKE/EKS through Terraform)
+- [Security](./development/security/README.md) - OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a standalone Go binary that provisions Kubernetes clusters (k3d locally, EKS/GKE in the cloud via Terraform)
+- [Development Environment Setup](./development/setup/environment.md) - How to set up a local development environment for the **OpenFrame CLI** (`openframe`)
+- [Local Development](./development/setup/local-development.md) - OpenFrame CLI (`openframe`) is a Go-based, single-binary command-line tool that provisions Kubernetes clusters (locally via k3d, or in the cloud via GKE/EKS through Terraform)
+- [Testing](./development/testing/README.md) - OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a standalone Go binary — it publishes no artifact other than the CLI itself
 
 ### Reference
-Reference docs are in `./reference/architecture/`:
-- [Ecosystem: OpenFrame CLI](./reference/architecture/ecosystem.md) - How OpenFrame CLI fits the wider system as a service (bash, go)
-- [openframe-cli Module Documentation](./reference/architecture/overview.md) - Overview of how OpenFrame CLI bootstraps and manages the OpenFrame platform lifecycle
+
+Reference docs are in `./reference/architecture/`.
+
+- [Ecosystem: OpenFrame CLI](./reference/architecture/ecosystem.md) - OpenFrame CLI is a **service** (bash, go)
+- [openframe-cli Module Documentation](./reference/architecture/overview.md) - OpenFrame CLI (`openframe`) is the Go-based command-line tool that bootstraps and manages the lifecycle of the OpenFrame platform
 
 ### Diagrams
+
 Visual documentation - View Mermaid diagrams in: `./diagrams/architecture/`
-- [Diagrams Overview](./diagrams/architecture/README.md) - Index of the architecture diagrams
-- `./diagrams/architecture/architecture-diagram.mmd` - High-level architecture diagram
-- `./diagrams/architecture/bootstrap-sequence.mmd` - Sequence diagram of the bootstrap flow
-- `./diagrams/architecture/component-relationships.mmd` - Diagram of relationships between components
+
+- [Diagrams Overview](./diagrams/architecture/README.md)
+- [Architecture Diagram](./diagrams/architecture/Architecture-Diagram.mmd)
+- [Bootstrap Sequence Diagram](./diagrams/architecture/Bootstrap-Sequence-Diagram.mmd)
+- [Component Relationships](./diagrams/architecture/Component-Relationships.mmd)
 
 ### CLI Tools
 
 The OpenFrame Main code Repository is maintained in a separate repository:
 - **Repository**: [flamingo-stack/openframe-oss-tenant](https://github.com/flamingo-stack/openframe-oss-tenant)
+
 - **Documentation**: [CLI Documentation](https://github.com/flamingo-stack/openframe-oss-tenant/tree/main/docs)
 
 **Note**: CLI tools are NOT located in this repository. Always refer to the external repository for installation and usage.
 
-### Other documentation
+### Other Documentation
 
 Documentation coming soon.
 
@@ -56,4 +60,4 @@ Documentation coming soon.
 - [License](../LICENSE.md) - License information
 
 ---
-*Documentation generated by [🦩 Flamingo Code Documentation](https://flamingo.run)*
+*Documentation generated by [🦩 flamingo Code Documentation](https://flamingo.run)*

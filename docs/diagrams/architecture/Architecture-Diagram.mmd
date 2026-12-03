@@ -1,5 +1,5 @@
 graph TB
-    subgraph "CLI Layer (cmd/)"
+    subgraph CliLayer["CLI Layer (cmd/)"]
         Bootstrap[bootstrap]
         Cluster[cluster]
         App[app]
@@ -7,7 +7,7 @@ graph TB
         Update[update]
     end
 
-    subgraph "Domain Services (internal/)"
+    subgraph Domain["Domain Services (internal/)"]
         ClusterSvc["cluster.ClusterService"]
         ChartSvc["chart.services.ChartService"]
         AppStatus["app/status.Service"]
@@ -15,7 +15,7 @@ graph TB
         SelfUpdate["selfupdate.Updater"]
     end
 
-    subgraph "Providers"
+    subgraph Providers["Providers"]
         K3d["k3d provider"]
         EKS["EKS provider (terraform)"]
         GKE["GKE provider (terraform)"]
@@ -23,7 +23,7 @@ graph TB
         Helm["Helm provider"]
     end
 
-    subgraph "External Systems"
+    subgraph External["External Systems"]
         Docker[("Docker")]
         K8sAPI[("Kubernetes API")]
         CloudAPI[("GCP / AWS APIs")]

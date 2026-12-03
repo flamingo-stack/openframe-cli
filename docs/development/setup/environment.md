@@ -1,26 +1,17 @@
-## Development Environment Setup
 
-This guide covers setting up a local development environment for the **OpenFrame CLI** (`openframe`), the Go-based command-line tool that bootstraps and manages the [OpenFrame](https://openframe.ai) platform by [Flamingo](https://flamingo.run). It provisions Kubernetes clusters (k3d locally, GKE/EKS in the cloud via Terraform) and deploys the OpenFrame platform onto them through ArgoCD's app-of-apps pattern.
+# Development Environment Setup
 
-> **Note on scope:** This repository (`flamingo-stack/openframe-cli`) contains only the CLI binary's source. The platform application code it deploys lives in the separate [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant) repository, which the CLI clones at install/upgrade time. Per the organization's repository graph, `openframe-cli` publishes a single Go module (`github.com/flamingo-stack/openframe-cli`) and has no recorded upstream dependencies or downstream consumers within the organization — it is a standalone, user-facing binary distributed via GitHub Releases and `go install`, not a library other repositories import.
+This guide covers how to set up a local development environment for the **OpenFrame CLI** (`openframe`), the Go-based command-line tool published at [flamingo-stack/openframe-cli](https://github.com/flamingo-stack/openframe-cli). The CLI provisions Kubernetes clusters (k3d locally, GKE/EKS in the cloud via Terraform) and deploys the OpenFrame platform onto them using ArgoCD's app-of-apps pattern.
 
-Before proceeding, make sure you have reviewed the general prerequisites in `../../getting-started/prerequisites.md` and the quick-start flow in `../../getting-started/quick-start.md`.
+> **Note:** The OpenFrame platform's application code (the services the CLI deploys) lives in a separate, external repository: [flamingo-stack/openframe-oss-tenant](https://github.com/flamingo-stack/openframe-oss-tenant). This document covers setting up a workstation to build and develop **the CLI itself**, not that application repository. Per the organization's dependency graph, this repository publishes a single Go module (`github.com/flamingo-stack/openframe-cli`) and has no recorded upstream dependencies or downstream consumers — it is a standalone, user-facing binary, not a library imported elsewhere.
 
-### Hardware requirements
+For a conceptual overview of how the CLI's command groups, domain services, and providers fit together, see `../../reference/architecture/overview.md` and `../../reference/architecture/ecosystem.md`.
 
-Because the CLI's primary job is to provision a Kubernetes cluster (local or cloud) and run the full OpenFrame platform on it, your development machine needs headroom beyond what building the Go binary itself requires:
+## Required Development Tools
 
-| Resource | Minimum | Recommended |
-|---|---|---|
-| RAM | 24 GB | 32 GB |
-| CPU Cores | 6 | 12 |
-| Disk Space | 50 GB | 100 GB |
+### Go Toolchain
 
----
-
-## 1. Required development tools
-
-The module declaration in `go.mod` pins the toolchain explicitly:
+The project is a single Go module. Its `go.mod` pins both the language version and the exact toolchain:
 
 ```text
 module github.com/flamingo-stack/openframe-cli
@@ -29,162 +20,165 @@ go 1.26.0
 toolchain go1.26.5
 ```
 
-> The `go.mod` comment notes that Go 1.26.0/1.26.1 crash intermittently on Windows-amd64 during GC stack scanning (a known upstream Go issue); the pinned `toolchain go1.26.5` line is what keeps CI and release builds off the affected runtimes. Match this toolchain locally rather than whatever `go` version happens to be on `$PATH`.
+> **Warning:** The `go.mod` comment explains why the toolchain is pinned above the `go` directive: Go `1.26.0`/`1.26.1` crash intermittently on `windows-amd64` during GC stack scanning (return addresses get corrupted — tracked upstream as `golang/go#77975`). The fix shipped in `1.26.2`. CI and releases resolve the toolchain from this file, so install a Go toolchain manager (or `go` itself) that honors the `toolchain` directive rather than hard-pinning an older `1.26.x`.
 
-### Core toolchain
+Install Go from the official distribution for your OS, then confirm the version `go.mod` expects is what gets used for builds (`go build` automatically fetches/uses the pinned toolchain when your local `go` binary is older).
 
-| Tool | Why it's needed |
-|---|---|
-| Go 1.26.x (toolchain `go1.26.5`) | Builds and tests the CLI; `go install github.com/flamingo-stack/openframe-cli@latest` is one of the documented installation paths |
-| Git | Source control, and the CLI itself shells out to git-style operations via `go-git/go-git/v5` (vendored, no system git required for runtime, but useful for development) |
-| Docker | Required to run the local k3d cluster that `openframe cluster create` / `openframe bootstrap` provision |
-| `golangci-lint` v2 | Static analysis gate — see `.golangci.yml` at the repository root |
+### Git
 
-### Runtime dependencies shelled out to by the CLI
+Required both for cloning this repository and because the CLI itself shells out to Git for application deployment: `internal/chart/providers/git/git.go` and `internal/chart/providers/git/repository.go` clone the `flamingo-stack/openframe-oss-tenant` chart repository at install time via `go-git` (`github.com/go-git/go-git/v5` in `go.mod`). Having a working system Git install is useful for comparing behavior and debugging auth (`internal/chart/providers/git/auth.go`).
 
-The CLI does not vendor these as Go dependencies; instead it orchestrates them at runtime through the `internal/shared/executor` abstraction (`internal/shared/executor/executor.go`). Having them installed locally lets you exercise the full `cluster create` / `app install` flows during development:
+### Docker
 
-- **Docker** — backs local k3d clusters
-- **k3d** — local Kubernetes cluster provider (`internal/cluster/providers/k3d/manager.go`)
-- **Helm** — installs ArgoCD and the app-of-apps chart (`internal/chart/providers/helm/manager.go`)
-- **Terraform** — provisions EKS/GKE clusters (`internal/cluster/providers/terraform/engine.go`)
-- **gcloud** — GKE cluster auth and discovery (`internal/cluster/prerequisites/gcloud/gcloud.go`)
-- **AWS CLI** — EKS cluster auth and discovery (`internal/cluster/prerequisites/aws/aws.go`)
+The local cluster provider (`internal/cluster/providers/k3d/`) provisions clusters via [k3d](https://k3d.io), which itself requires a running Docker daemon. `internal/cluster/prerequisites/docker/docker.go` is the prerequisite checker the CLI runs before `cluster create --type k3d`; a working Docker Desktop (macOS/Windows) or Docker Engine (Linux) installation is required to run and test local-cluster code paths.
 
-Several of these (k3d, Helm, mkcert, Terraform, infracost) are instead **downloaded and version-pinned by the CLI itself** through `internal/shared/download/`, with every download checksum-verified against the pins recorded in `internal/shared/download/pins.go` before use — never fetched via an unverified `curl | bash`. You generally do not need to pre-install these yourself; running `openframe prerequisites check` (see `cmd/prerequisites/prerequisites.go`) reports what is missing, and `openframe prerequisites install` auto-installs on macOS/Linux (Windows prints manual install links instead, handled in `internal/prerequisites/runner.go`).
+### k3d, Helm, Terraform, gcloud, AWS CLI
 
-### Key third-party Go libraries (from `go.mod`)
+These are the external binaries the CLI's `prerequisites` command group checks for and can install:
 
-These shape how you'll read and extend the codebase:
-
-| Library | Role |
-|---|---|
-| `github.com/spf13/cobra` | Command routing and flag parsing for the entire `cmd/` tree |
-| `k8s.io/client-go` | Native Kubernetes API access (health checks, resource queries, context resolution) |
-| `github.com/pterm/pterm` | Terminal rendering — tables, spinners, boxes, themed status printers |
-| `github.com/charmbracelet/huh`, `github.com/charmbracelet/bubbletea` | Interactive prompts/wizards and the `app status --interactive` TUI |
-| `github.com/sigstore/sigstore-go` | Cosign keyless signature verification for self-update integrity |
-| `github.com/hashicorp/terraform-exec`, `github.com/hashicorp/terraform-json` | Drives Terraform plans/applies for EKS/GKE and parses their JSON output |
-| `github.com/go-git/go-git/v5` | Git operations for cloning the app-of-apps chart repository |
-| `golang.org/x/mod` (`semver`) | Semantic version comparison for update/downgrade decisions |
-| `sigs.k8s.io/yaml` | JSON/YAML round-tripping for `--output json|yaml` command output |
-
----
-
-## 2. IDE recommendations and setup
-
-The repository is a plain Go module (no `package.json` or Maven/Gradle build, confirmed by the absence of a frontend or backend manifest in this repository) — any Go-aware editor works, but the two most common choices in the team are:
-
-### GoLand / IntelliJ (with the Go plugin)
-
-1. Open the repository root (where `go.mod` lives) as the project root.
-2. Point the Go SDK setting at a Go 1.26.x installation matching the `toolchain` line in `go.mod`.
-3. Enable "Go Modules" integration (it is auto-detected from `go.mod`).
-4. Configure the bundled `golangci-lint` integration to read `.golangci.yml` from the repository root so inline lint warnings match what CI enforces.
-
-### VS Code
-
-1. Open the repository root.
-2. Install the official Go extension (`golang.go`). It will prompt to install supporting tools (`gopls`, `dlv`, `goimports`) on first open — accept these, they back code navigation, debugging, and formatting.
-3. Set `"go.lintTool": "golangci-lint"` and `"go.lintFlags": ["--config=.golangci.yml"]` in your workspace settings so inline diagnostics match the configuration in `.golangci.yml`.
-4. Enable "format on save" with `goimports` as the formatter to keep import grouping consistent with the codebase's alias conventions (see below).
-
-### Editor extensions/plugins
-
-| Editor | Extension | Purpose |
+| Tool | Checked/installed by | Needed for |
 |---|---|---|
-| VS Code | `golang.go` | Core Go language support: `gopls`, debugging, test run/debug lenses |
-| VS Code | A YAML extension | Editing Helm values files and Terraform-adjacent YAML (the chart configuration wizard reads/writes `openframe-helm-values.yaml`) |
-| VS Code / GoLand | HashiCorp Terraform extension | Syntax/validation support for the embedded Terraform templates under `internal/cluster/providers/eks/templates/main.tf` and `internal/cluster/providers/gke/templates/main.tf` |
-| GoLand | Built-in Go plugin | SDK management, test runner, debugger, refactoring |
+| k3d | `internal/cluster/prerequisites/k3d/k3d.go` | Local cluster provisioning |
+| Helm | `internal/cluster/prerequisites/helm/helm.go`, `internal/chart/prerequisites/helm/helm.go` | ArgoCD + app-of-apps install (`internal/chart/providers/helm/`) |
+| Terraform | `internal/cluster/prerequisites/terraform/terraform.go` | GKE/EKS cluster provisioning (`internal/cluster/providers/terraform/`) |
+| gcloud | `internal/cluster/prerequisites/gcloud/gcloud.go` | GKE cluster auth |
+| AWS CLI | `internal/cluster/prerequisites/aws/aws.go` | EKS cluster auth |
+| infracost | `internal/cluster/prerequisites/infracost/infracost.go` | Cost preview before cloud cluster creation |
+| mkcert | `internal/chart/prerequisites/certificates/certificates.go` | Local TLS certificates for `localhost` ingress |
 
-> There is no frontend package manifest in this repository (`packageJsonPath` is not set), so no JavaScript/TypeScript tooling (ESLint, Prettier, etc.) applies here.
+> Rather than requiring you to hand-install every one of these, the CLI itself downloads pinned, checksum-verified copies of k3d/Helm/mkcert/Terraform/infracost at runtime (`internal/shared/download/pins.go`, `verify.go`). For day-to-day CLI *development* you do not strictly need all of them pre-installed system-wide — running `go run . prerequisites check --type k3d` (or whichever `--type` you are working on) from a built binary will tell you what is missing. If you intend to exercise real cluster flows locally rather than just unit tests, install Docker + k3d + Helm yourself to shorten each iteration loop.
 
----
+### golangci-lint
 
-## 3. Static analysis and linting
+This repository ships a `.golangci.yml` (v2 configuration) at the repository root. It extends the "standard" default lint set with:
 
-The repository root `.golangci.yml` configures **golangci-lint v2**, added specifically as "the primary drift detector across the codebase" per its own comments. Run it locally before pushing:
-
-```bash
-golangci-lint run ./...
+```yaml
+linters:
+  default: standard
+  enable:
+    - gosec        # security: G204 (subprocess), G304 (file path), G306 (file perms), etc.
+    - bodyclose
+    - errorlint
+    - misspell
 ```
 
-Key points from the configuration:
+Install `golangci-lint` locally and run it before opening a PR — the config deliberately keeps the full `gosec` rule set (`excludes: []`) because the project's remediation backlog maps directly onto `gosec` findings: `G204` (subprocess construction, relevant anywhere the CLI shells out via `internal/shared/executor/`), `G304`/`G306` (file path and permission handling, relevant to `internal/chart/utils/config/paths.go` and certificate/config writers), and `G107` (unverified downloads, relevant to `internal/shared/download/`). Test files (`_test.go`) are exempted from `errcheck` and `gosec` since they legitimately ignore errors and use weak fixtures.
 
-- `linters.default: standard` — the v2 standard set (`errcheck`, `govet`, `ineffassign`, `staticcheck`, `unused`) is the baseline.
-- Additionally enabled: `gosec` (security — subprocess execution, file paths, file permissions, unverified downloads), `bodyclose`, `errorlint`, `misspell`.
-- `gosec.excludes: []` — the full default rule set is kept; security rules are never silently excluded.
-- `govet.enable-all: true`, with `fieldalignment` and `shadow` explicitly disabled as noise exclusions.
-- Test files (`_test\.go`) are exempted from `errcheck` and `gosec` — tests intentionally ignore some errors and use weak fixtures.
-- `issues.max-issues-per-linter: 0` and `max-same-issues: 0` — every finding is shown, nothing is capped, so the backlog stays visible.
+```bash
+golangci-lint run
+```
 
-This repository also enforces a set of organization- and repository-specific code review rules beyond what `golangci-lint` checks mechanically — for example, that every Cobra command group is returned by a `Get<Group>Cmd()` factory (not constructed inline), that service types are unexported structs instantiated only via a `New<Name>Service` constructor, that errors already shown to the user are wrapped in `AlreadyHandledError` before returning to `main`, and that cross-package imports which would collide on their last path segment (e.g. two packages both named `config` or `ui`) carry a disambiguating camelCase alias such as `sharedErrors` or `chartServices`. Review these conventions against the actual source in `internal/` and `cmd/` as you work — they are enforced on every pull request.
+### Code Signing Tooling (Release Builds Only)
 
----
+`scripts/sign-binary.sh` is used for signing release binaries. You generally will not need this for day-to-day feature development — it is part of the release pipeline — but if you are working on release/signing logic, be aware it exists at the repository root under `scripts/`.
 
-## 4. Environment variables for development
+## IDE Recommendations and Setup
 
-The CLI reads configuration primarily from flags and from the Helm values file it manages (`openframe-helm-values.yaml`, resolved via `internal/chart/utils/config/paths.go`'s `DefaultHelmValuesFile` constant), rather than from a `.env` file. The environment variables that matter during development are the ones the underlying tools (Docker, gcloud, AWS CLI, Terraform, Kubernetes) already expect:
+### Recommended: An Editor With First-Class Go Tooling
+
+This is a single-module Go CLI with no frontend (`package.json`) or JVM backend (`pom.xml`) component — `go.mod` at the repository root is the only manifest. Any editor with solid `gopls` (the Go language server) integration works well:
+
+- **Visual Studio Code** with the official Go extension (`golang.go`) — the most common choice for this kind of project. It wraps `gopls`, `dlv` (debugging), `gofmt`/`goimports`, and `go vet` with no extra configuration beyond installing the extension and letting it bootstrap its toolchain on first open.
+- **GoLand** (JetBrains) — a Go-specific IDE with built-in debugging, refactoring, and test-running that needs no extension setup.
+- **Neovim/Vim** with `gopls` configured via a LSP client (e.g. `nvim-lspconfig`) — a lighter-weight option for contributors already in a terminal-centric workflow.
+
+Whichever editor you choose, point it at the repository root (where `go.mod` lives) so module-aware navigation, "go to definition" across `internal/` packages, and inline `go vet`/lint diagnostics work correctly.
+
+### Editor Extensions/Plugins
+
+For VS Code specifically:
+
+| Extension | Purpose |
+|---|---|
+| `golang.go` (official Go extension) | `gopls` integration, debugging via `dlv`, test runner, formatting on save |
+| A YAML extension | The CLI reads/writes Helm values YAML (`openframe-helm-values.yaml`, see `internal/chart/utils/config/paths.go`) and the project's own `.golangci.yml`; syntax highlighting and schema validation help when editing either |
+| A Terraform/HCL extension | Useful when working on `internal/cluster/providers/eks/templates/main.tf` or `internal/cluster/providers/gke/templates/main.tf`, the Terraform root modules the CLI generates and drives for cloud clusters |
+
+Configure the Go extension to run `goimports` (not just `gofmt`) on save, since the codebase's own lint configuration enables `std-error-handling` and `comments` presets that expect consistently organized imports — particularly important given this repository's own import-aliasing rule described below.
+
+## Required Code Conventions Enforced in Review
+
+Before writing code, be aware of two import-related conventions that CI-level review enforces on this repository (in addition to the `golangci-lint` checks above):
+
+- **Disambiguating import aliases.** When a file imports multiple packages from within `github.com/flamingo-stack/openframe-cli` that would otherwise collide on their last path segment (for example, two different `config`, `ui`, or `errors` packages), each must carry a camelCase alias that encodes the owning subsystem — e.g. `sharedErrors`, `chartServices`, `uiCluster`, `utilTypes`. You can see this pattern already in use, e.g. `internal/chart/ui/configuration/branch.go` importing `sharedUI "github.com/flamingo-stack/openframe-cli/internal/shared/ui"` and `internal/chart/utils/config/service.go` importing `sharedConfig "github.com/flamingo-stack/openframe-cli/internal/shared/config"`. Bare last-segment names are only acceptable when there is genuinely no ambiguity in the file.
+- **Wrapped errors at call boundaries.** Errors returned from a called function should be wrapped with a short, lowercase context string using `fmt.Errorf("<description>: %w", err)` rather than returned bare — this preserves the causal chain for debugging. You can see this throughout the chart configuration code, e.g. `internal/chart/ui/configuration/wizard.go`'s `fmt.Errorf("branch configuration failed: %w", err)`.
+
+Run `get_code_rules` style review locally in your head before submitting: both of these are judged, active rules on this repository and apply to `**/*.go`.
+
+## Environment Variables for Development
+
+The CLI reads configuration primarily through command-line flags rather than a large surface of environment variables, but a few are relevant during development and testing:
 
 | Variable | Purpose |
 |---|---|
-| `$PATH` | Must include the directory holding the `openframe` binary if built locally (e.g. via `go build`), plus `docker`, `helm`, `k3d`, `terraform`, `gcloud`, and `aws` if you pre-install them instead of letting the CLI auto-install them |
-| `$KUBECONFIG` | Standard kubeconfig path used by `k8s.io/client-go` when the CLI reads cluster context/health (`internal/k8s/accessor.go`, `internal/k8s/contexts.go`, `internal/k8s/restconfig.go`) |
-| `$HOME` | Used to resolve the certificate directory at `$HOME/.config/openframe/certs`, created automatically by `GetCertificateDirectory()` in `internal/chart/utils/config/paths.go` if it does not already exist |
-| `$GOPATH` / `$GOBIN` | Standard Go toolchain locations; relevant if you install the CLI with `go install github.com/flamingo-stack/openframe-cli@latest` |
+| `GOTOOLCHAIN` | Standard Go env var; leave unset or `auto` so the toolchain pinned in `go.mod` (`go1.26.5`) is honored automatically rather than overridden |
+| `KUBECONFIG` | Standard Kubernetes client env var. The CLI's `internal/k8s/restconfig.go` and `internal/k8s/contexts.go` resolve kube contexts the same way `kubectl` does, so pointing `$KUBECONFIG` at a specific file is useful when you want to test against a cluster without disturbing your default context |
+| `AWS_PROFILE` / standard AWS SDK variables | Relevant when exercising the EKS provider (`internal/cluster/providers/eks/`, `internal/cluster/prerequisites/aws/aws.go`); the generated Terraform root module (`internal/cluster/providers/eks/templates/main.tf`) accepts a `profile` variable that maps to AWS CLI profile resolution |
+| `GOOGLE_APPLICATION_CREDENTIALS` / standard gcloud variables | Relevant when exercising the GKE provider (`internal/cluster/providers/gke/`, `internal/cluster/prerequisites/gcloud/gcloud.go`) |
 
-> Docker registry credentials, Ngrok API keys/auth tokens, and similar secrets are **not** environment variables — they are collected interactively by the chart configuration wizard (`internal/chart/ui/configuration/docker.go`, `internal/chart/ui/configuration/ingress.go`) and immediately registered with the redaction helper (`redact.RegisterSecret`) so they never leak into verbose logs or error output. Refer to your environment configuration for any registry or tunnel credentials you need to supply interactively; do not hardcode them.
+Beyond these standard tool-level variables, internal configuration knobs are centralized in `internal/shared/config/envbool.go`, `internal/shared/config/system.go`, and `internal/shared/config/transport.go` — read those files directly if you need to know exactly which boolean/environment toggles the CLI's own code checks, since the specific variable names are implementation detail that can change between releases and are not part of this document's scope.
 
-### Cloud provider authentication
+> **Note on secrets during development:** the CLI never reads Docker registry or ngrok credentials from environment variables — they are collected interactively (see `internal/chart/ui/configuration/docker.go` and `internal/chart/ui/configuration/ingress.go`) and immediately registered with the redaction helper (`internal/shared/redact/redact.go`) so they never reach verbose logs or error output. When developing or testing these flows, do not try to shortcut them via env vars; follow the same interactive/redacted path the production code uses.
 
-For EKS/GKE development flows, authenticate through the respective CLI tools before running `openframe cluster create --type eks` or `--type gke`:
+## Building and Running Locally
 
-- **AWS**: standard AWS CLI credential resolution (`~/.aws/credentials`, `$AWS_PROFILE`, or environment-based credentials) — consumed by `internal/cluster/prerequisites/aws/aws.go` and the generated Terraform workspace's `profile` variable (see `internal/cluster/providers/eks/templates/main.tf`).
-- **GCP**: `gcloud auth login` / `gcloud auth application-default login` — consumed by `internal/cluster/prerequisites/gcloud/gcloud.go` and the generated Terraform workspace's `project`/`region` variables (see `internal/cluster/providers/gke/templates/main.tf`).
-
-Both generated Terraform root modules pin exact module/provider versions deliberately (the EKS template's comments explain that a floating `~> 21.0` constraint once broke cluster creation three separate ways after a minor version bump) — do not loosen these pins locally without re-running a full create/delete pass.
-
----
-
-## 5. Building and running locally
+From the repository root, after cloning:
 
 ```bash
-# Build the binary
+git clone https://github.com/flamingo-stack/openframe-cli.git
+cd openframe-cli
 go build -o openframe .
-
-# Run unit tests (the Makefile's test-unit target excludes tests/integration/...)
-go test ./...
-
-# Run static analysis
-golangci-lint run ./...
 ```
 
-Integration tests under `tests/integration/` require Docker/k3d and real external binaries; they are gated behind the `integration` build tag and are intentionally excluded from a plain `go test ./...` run. See `tests/integration/common/cli_runner.go`, `tests/integration/common/cluster_management.go`, and `tests/integration/common/dependencies.go` for how they drive the CLI end-to-end, and `../testing/README.md` for the project's testing conventions in more depth.
-
-For a day-to-day local development loop — building, running against a local k3d cluster, and iterating — see `./local-development.md`. For the broader architecture this CLI implements (command layer, domain services, providers), see `../architecture/README.md` and the reference architecture document at `../../reference/architecture/overview.md`, which includes the full component diagram and bootstrap sequence. Security-sensitive conventions (checksum-verified downloads, cosign/Sigstore verification for self-update, secret redaction) are covered in `../security/README.md`. Contribution conventions, including commit and PR expectations, are in `../contributing/guidelines.md`.
-
-### Trying the CLI against a real cluster
-
-Once built, the fastest way to validate a local change end-to-end is the one-shot bootstrap flow:
+`main.go` is the process entrypoint — it calls `cmd.Execute()` and maps errors to exit codes, preserving a failed external command's own exit code when available (`exitCode` in `main.go` inspects `executor.CommandError`). During development you can skip the explicit build step and run subcommands directly:
 
 ```bash
-./openframe bootstrap my-dev-cluster --verbose
+go run . prerequisites check --type k3d
+go run . cluster create my-dev-cluster
 ```
 
-This chains `cluster create` (k3d by default) and `app install` (ArgoCD + app-of-apps) in one step, per `internal/bootstrap/service.go`. For more granular control while developing a specific area, use the subcommands directly — `openframe cluster create`, `openframe app install`, `openframe app status --interactive` (the k9s-style TUI backed by `internal/app/status/tui/tui.go`), and `openframe app uninstall`. See the task-focused how-to guides for creating a cluster (`../../getting-started/how-to/create-a-new-kubernetes-cluster-with-openframe-cli.md`), installing the platform (`../../getting-started/how-to/install-the-openframe-platform-onto-a-cluster.md`), checking status (`../../getting-started/how-to/check-the-status-of-your-openframe-cluster-and-apps.md`), and tearing everything down (`../../getting-started/how-to/uninstall-openframe-and-delete-a-cluster.md`).
+`cmd/root.go` builds the root Cobra command tree; the full set of command groups — `bootstrap`, `cluster`, `app`, `prerequisites`, `update` — are wired there and documented in `../../reference/architecture/overview.md`.
 
-> On Windows, the native build automatically re-executes itself inside WSL2 (`internal/shared/wsllauncher/launcher.go`) before any cluster command runs, because the local cluster (Docker + k3d) and the native Kubernetes client must share a network namespace a native Windows process cannot reach reliably. Keep this in mind when debugging platform-specific behavior — Windows development effectively happens inside WSL2 even when you invoke the `.exe` directly.
+### Running Tests
 
----
+Test support code lives under `tests/`:
 
-## 6. Architecture reference while you develop
+- `tests/integration/common/` — integration test helpers for CLI invocation (`cli_runner.go`), cluster lifecycle (`cluster_management.go`), and dependency checks (`dependencies.go`)
+- `tests/testutil/` — shared assertions, cluster test fixtures, command-flag contract checks (`flag_contract.go`), and setup helpers
 
-```mermaid
-flowchart LR
-  cli["OpenFrame CLI"]
+Run the standard Go test command from the repository root:
+
+```bash
+go test ./...
 ```
 
-Per the organization's repository graph (index coverage: full), `openframe-cli` has no recorded upstream dependencies on other internally-published artifacts, and no other repository in the organization is recorded as consuming it — it is a standalone binary. The one exception worth knowing as you develop: it **clones** (does not import) the separate `flamingo-stack/openframe-oss-tenant` repository at install/upgrade time, using the `GitHubRepo`/`GitHubBranch` configuration modeled in `internal/chart/models/appofapps.go`. If you are testing changes to the app-of-apps install flow, you will likely need a checkout or fork reference of that external repository's branch, configured through the branch wizard in `internal/chart/ui/configuration/branch.go`.
+Because the codebase routes every shelled-out command through `internal/shared/executor/executor.go`, most unit tests exercise a mock executor (`internal/shared/executor/mock.go`) rather than invoking real Docker/k3d/Helm/Terraform binaries — so the bulk of the test suite runs without any of the external tools listed above actually installed.
 
-For the full component-relationship and bootstrap-sequence diagrams referenced throughout this document, see `../../reference/architecture/ecosystem.md` and the diagrams indexed under `../../diagrams/architecture/README.md`.
+## Hardware Requirements
+
+Because the CLI's primary purpose is provisioning real Kubernetes clusters (locally via k3d/Docker, or validating against cloud providers), a development workstation should meet:
+
+| Tier | RAM | CPU Cores | Disk |
+|---|---|---|---|
+| Minimum | 24 GB | 6 cores | 50 GB |
+| Recommended | 32 GB | 12 cores | 100 GB |
+
+These figures account for running a local k3d cluster plus the OpenFrame platform's own services (deployed from the external `flamingo-stack/openframe-oss-tenant` repository) on top of it, not just compiling the Go binary itself — compiling and unit-testing the CLI alone is comparatively lightweight.
+
+## Platform Notes
+
+### Windows: WSL2 Requirement
+
+On Windows, the native `openframe` binary re-executes itself inside WSL2 before any cluster command runs (`internal/shared/wsllauncher/launcher.go`, `internal/shared/wsllauncher/install.go`). This exists because the local cluster stack (Docker + k3d) and the Kubernetes client need to share a network namespace that a native Windows process cannot reach reliably. If you are developing on Windows:
+
+- Ensure WSL2 is installed and a distribution is set up before testing cluster commands.
+- `internal/platform/wsl_hint.go` and `internal/platform/platform.go` contain the per-OS guidance and error messaging the CLI surfaces when WSL2 is missing or misconfigured — read these first if you hit platform-specific failures during development.
+- `internal/cluster/providers/k3d/wsl.go` contains k3d-specific WSL handling.
+
+### macOS / Linux
+
+No special re-exec step is required; the CLI runs natively and shells out to Docker/k3d/Helm/Terraform directly through `internal/shared/executor/`.
+
+## Where to Go Next
+
+Once your toolchain is installed and `go build` succeeds, the local development workflow — including how to exercise cluster and app commands end-to-end against a real k3d cluster — is covered in `./local-development.md`. For the project's contribution conventions (commit style, PR expectations), see `../contributing/guidelines.md`. For a deeper architectural tour of how `cmd/`, `internal/`, and the provider packages relate, see `../architecture/README.md` and the diagrams indexed at `../../diagrams/architecture/README.md`.

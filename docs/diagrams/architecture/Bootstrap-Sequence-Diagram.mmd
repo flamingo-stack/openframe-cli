@@ -1,0 +1,32 @@
+sequenceDiagram
+    participant User
+    participant CLI as cmd/bootstrap
+    participant BootSvc as bootstrap.Service
+    participant ClusterSvc as cluster.ClusterService
+    participant K3d as k3d provider
+    participant ChartSvc as chart.services.ChartService
+    participant ArgoCD as argocd.Manager
+    participant Git as git.Repository
+    participant K8s as Kubernetes API
+
+    User->>CLI: openframe bootstrap my-cluster
+    CLI->>BootSvc: Execute(cmd, args)
+    BootSvc->>ChartSvc: ValidateHelmValuesFile()
+    BootSvc->>ClusterSvc: CreateCluster(ctx, config)
+    ClusterSvc->>K3d: CreateCluster(ctx, config)
+    K3d->>K8s: provision cluster, wait ready
+    K3d-->>ClusterSvc: rest.Config
+    ClusterSvc-->>BootSvc: rest.Config
+    BootSvc->>ChartSvc: InstallChartsWithConfigContext(ctx, req)
+    ChartSvc->>ArgoCD: Install (helm upgrade --install)
+    ArgoCD->>K8s: deploy ArgoCD release
+    ChartSvc->>Git: CloneChartRepository(ref)
+    Git-->>ChartSvc: local chart path
+    ChartSvc->>ArgoCD: InstallAppOfAppsFromLocal
+    ArgoCD->>K8s: deploy app-of-apps
+    ChartSvc->>ArgoCD: WaitForApplications(ctx)
+    ArgoCD->>K8s: poll Application sync/health
+    K8s-->>ArgoCD: Synced/Healthy
+    ArgoCD-->>ChartSvc: ready
+    ChartSvc-->>BootSvc: success
+    BootSvc-->>User: summary card (cluster, stages, status/access hints)

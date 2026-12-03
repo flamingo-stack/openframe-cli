@@ -3,166 +3,173 @@
 
 OpenFrame CLI (`openframe`) is the Go-based command-line tool that bootstraps and manages the lifecycle of the [OpenFrame](https://openframe.ai) platform by [Flamingo](https://flamingo.run). It provisions a Kubernetes cluster — locally via k3d, or in the cloud via GKE/EKS through Terraform — and deploys the OpenFrame platform onto it using ArgoCD's app-of-apps pattern.
 
-The platform's application code itself lives in a separate repository, [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant), which this CLI clones and deploys. This Quick Start covers only the CLI: installing it and running your first `openframe bootstrap`.
+> **Note:** The platform's application code (the services OpenFrame actually deploys) lives in a separate, external repository: [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant). This CLI clones that repository and deploys it onto the clusters it provisions — it does not contain the platform's application code itself.
 
-> This repository publishes a single Go module, `github.com/flamingo-stack/openframe-cli`. Per the organization's code graph, it has no recorded upstream dependencies and no downstream consumers — it is a standalone, user-facing CLI binary distributed via GitHub Releases and `go install`, not a library consumed by other repositories.
+This page gets you from zero to a running OpenFrame platform in one command.
 
-## Hardware requirements
+## Before You Start
 
-Before you start, make sure the machine (or the cluster you point the CLI at) meets these minimums:
+> **Hardware requirements**
+> - Minimum: 24GB RAM, 6 CPU cores, 50GB disk
+> - Recommended: 32GB RAM, 12 CPU cores, 100GB disk
+>
+> These are enforced as advisory checks, not hard blocks — `openframe app install` warns and continues if a target cluster is smaller than recommended, it does not refuse to run.
 
-| Resource | Minimum | Recommended |
-|---|---|---|
-| RAM | 24 GB | 32 GB |
-| CPU Cores | 6 | 12 |
-| Disk Space | 50 GB | 100 GB |
+For a full breakdown of what needs to be installed before you run the CLI, see [Prerequisites](./prerequisites.md). In short: the CLI needs Docker and k3d for a local cluster, and shells out to tools (Helm, Terraform, gcloud, AWS CLI) that it can also download and verify for you via `openframe prerequisites install`.
 
-## TL;DR: 5-minute setup
+## TL;DR: 5-Minute Setup
 
-### 1. Install the CLI
+### 1. Download the Binary
 
-**macOS/Linux** — download the appropriate binary from the [Releases page](https://github.com/flamingo-stack/openframe-cli/releases), or build from source with Go:
+Grab the release archive for your platform from GitHub Releases:
 
 ```bash
-go install github.com/flamingo-stack/openframe-cli@latest
+# macOS / Linux — replace the asset name for your OS/arch
+curl -L -o openframe-cli.tar.gz \
+  https://github.com/flamingo-stack/openframe-cli/releases/latest/download/openframe-cli_darwin_arm64.tar.gz
+tar -xzf openframe-cli.tar.gz
+sudo mv openframe /usr/local/bin/openframe
 ```
 
-**Windows** — download the AMD64 build directly and run it the same way you would on other operating systems:
+On Windows, download the AMD64 archive and extract it:
 
 ```text
 https://github.com/flamingo-stack/openframe-cli/releases/latest/download/openframe-cli_windows_amd64.zip
 ```
 
-> On Windows, the native build re-executes itself inside WSL2 before any cluster command runs. This happens because the local cluster (Docker + k3d) and the native Kubernetes client used by the CLI need to share a network namespace that a native Windows process cannot reach reliably.
+Unzip it and run the `openframe.exe` binary from a terminal — the installation process is otherwise the same as on other platforms. See the full list of release assets at the [releases page](https://github.com/flamingo-stack/openframe-cli/releases).
 
-Confirm the binary is on your `$PATH` and runs:
+Alternatively, build from source if you have Go installed (see [go.mod](https://github.com/flamingo-stack/openframe-cli/blob/main/go.mod) for the required toolchain version):
+
+```bash
+git clone https://github.com/flamingo-stack/openframe-cli.git
+cd openframe-cli
+make build
+# binary is written to build/openframe-<os>-<arch>
+```
+
+> Windows users: cluster commands (k3d/Docker) re-execute the CLI inside WSL2 automatically — the native binary forwards the call and will auto-install a verified Linux binary into WSL the first time this happens. Make sure WSL2 is available.
+
+### 2. Verify the Install
 
 ```bash
 openframe --help
 ```
 
-### 2. Check prerequisites
+You should see the root command's usage, listing the command groups: `bootstrap`, `cluster`, `app`, `prerequisites`, and `update`.
 
-The CLI shells out to external tools for cluster and platform operations (Docker, k3d, Helm, Terraform, gcloud, the AWS CLI). Some of these — k3d, Helm, mkcert, Terraform, infracost — are downloaded by the CLI itself, pinned to exact versions and verified against SHA256 digests before use. Check what is already installed and what is missing:
+### 3. Check Prerequisites
 
 ```bash
 openframe prerequisites check
 ```
 
-To install anything missing (auto-installs on macOS/Linux; on Windows it prints manual installation links instead):
+This verifies the tools needed for your target cluster type are present (Docker, k3d, and Helm for a local cluster). Missing tools can be installed automatically:
 
 ```bash
 openframe prerequisites install
 ```
 
-### 3. Bootstrap the platform
+Binaries it downloads (k3d, Helm, mkcert, Terraform, infracost) are pinned to exact versions and checksum-verified before use.
 
-The fastest path from zero to a running OpenFrame platform is the `bootstrap` command, which chains cluster creation and platform installation into one step:
+### 4. Bootstrap OpenFrame
+
+The fastest path to a running platform is the `bootstrap` command, which creates a local k3d cluster and installs ArgoCD + the app-of-apps in one staged flow:
 
 ```bash
 openframe bootstrap
 ```
 
-Running it with no arguments starts an interactive flow that creates a local k3d cluster and installs the full platform (ArgoCD plus the app-of-apps). You can also give the cluster an explicit name:
+Pass a cluster name, or run non-interactively for CI/automation:
 
 ```bash
 openframe bootstrap my-cluster
-```
-
-For CI/automation, skip all prompts and reuse an existing `openframe-helm-values.yaml`:
-
-```bash
 openframe bootstrap --non-interactive
 ```
 
-Add `--verbose` to any of these if you want to see detailed ArgoCD sync progress while it installs.
+That's it — this single command replaces what would otherwise be `openframe cluster create` followed by `openframe app install`.
 
-## Basic "Hello World" example
+## Basic "Hello World" Example
 
-A minimal, from-nothing session looks like this:
+The smallest end-to-end example is the same `bootstrap` call above. Here is what happens, in order:
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as cmd/bootstrap
+    participant BootSvc as bootstrap.Service
+    participant ClusterSvc as cluster.ClusterService
+    participant K3d as k3d provider
+    participant ChartSvc as chart.services.ChartService
+    participant ArgoCD as argocd.Manager
+    participant K8s as Kubernetes API
+
+    User->>CLI: openframe bootstrap my-cluster
+    CLI->>BootSvc: Execute(cmd, args)
+    BootSvc->>ClusterSvc: CreateCluster(ctx, config)
+    ClusterSvc->>K3d: CreateCluster(ctx, config)
+    K3d->>K8s: provision cluster, wait ready
+    K3d-->>ClusterSvc: rest.Config
+    BootSvc->>ChartSvc: InstallChartsWithConfigContext(ctx, req)
+    ChartSvc->>ArgoCD: Install (helm upgrade --install)
+    ArgoCD->>K8s: deploy ArgoCD release
+    ChartSvc->>ArgoCD: InstallAppOfAppsFromLocal
+    ArgoCD->>K8s: deploy app-of-apps
+    ChartSvc->>ArgoCD: WaitForApplications(ctx)
+    ArgoCD->>K8s: poll Application sync/health
+    K8s-->>ArgoCD: Synced/Healthy
+    BootSvc-->>User: summary card (cluster, stages, status/access hints)
+```
+
+In an interactive terminal, `openframe bootstrap` walks you through a configuration wizard (cluster sizing, ingress mode, branch/tag to deploy); in `--non-interactive` mode it reuses an existing `openframe-helm-values.yaml` with no prompts.
+
+If you'd rather run the two stages separately (for example to inspect the cluster before installing the platform), the equivalent two commands are:
 
 ```bash
-# 1. Confirm the CLI is installed
-openframe --help
+openframe cluster create my-cluster
+openframe app install my-cluster
+```
 
-# 2. Check and install prerequisites (Docker, k3d, Helm, etc.)
-openframe prerequisites check
-openframe prerequisites install
+## Expected Output and Results
 
-# 3. Create a cluster and install OpenFrame in one step
-openframe bootstrap hello-openframe
+A successful `openframe bootstrap` ends with a summary card reporting the cluster name, the stages that ran, and hints for checking status and accessing the platform. From there:
 
-# 4. Once it finishes, check platform status
+**Check the platform is up:**
+
+```bash
 openframe app status
+```
 
-# 5. Get ArgoCD sign-in details
+This reports whether the cluster is reachable, lists every ArgoCD application with its sync/health state in a table, and prints an overall readiness summary. Add `--watch` for a live-refreshing view, or `--interactive` for a full TUI you can navigate (triggering syncs, inspecting individual applications).
+
+**Get ArgoCD sign-in details:**
+
+```bash
 openframe app access
 ```
 
-Behind the scenes, `bootstrap` runs the equivalent of `openframe cluster create` followed by `openframe app install`:
+This prints the ArgoCD `admin` username and password read from the cluster, plus the exact `kubectl port-forward` command to reach the UI at `https://localhost:8080`.
 
-1. It validates the cluster name.
-2. It creates a local k3d cluster and waits for a usable Kubernetes `rest.Config`.
-3. It installs ArgoCD via Helm with the CLI's custom values.
-4. It installs the app-of-apps by cloning the chart repository (from `flamingo-stack/openframe-oss-tenant` by default) and applying it through ArgoCD.
-5. It waits for every ArgoCD Application to report `Synced`/`Healthy`.
-6. It prints a closing summary card with the cluster name, each stage's result, and how to access the platform.
+Machine-readable output is available on most read commands via `--output json` or `--output yaml`, and every command supports `--non-interactive` to skip prompts — useful for wiring the CLI into CI pipelines.
 
-## Expected output
+## What Gets Installed
 
-During `openframe bootstrap`, expect a sequence of staged progress output: cluster creation, ArgoCD installation, app-of-apps installation, then a wait loop while ArgoCD applications reconcile. On success you'll see a summary card confirming the cluster is ready.
+| Stage | Command | What It Does |
+|---|---|---|
+| Cluster | `openframe cluster create` | Provisions a k3d (local, Docker-based), EKS, or GKE (cloud, via Terraform) Kubernetes cluster |
+| Platform | `openframe app install` | Installs ArgoCD, then the app-of-apps pulled from the external `openframe-oss-tenant` repository, and waits for every ArgoCD Application to sync and go healthy |
+| Combined | `openframe bootstrap` | Both of the above in one staged flow |
 
-Afterwards, `openframe app status` reports whether the cluster is reachable and lists each ArgoCD application with its sync and health state:
+## Next Steps
 
-```text
-Cluster reachable (3/3 nodes ready)
+Once your platform is running, these guides walk through the lifecycle in more depth:
 
-APPLICATION          SYNC      HEALTH
-app-of-apps          Synced    Healthy
-...
+- [Create a Local Kubernetes Cluster](./how-to/create-a-local-kubernetes-cluster.md) — a closer look at `openframe cluster create` and the k3d, EKS, and GKE provider options
+- [Install OpenFrame onto a Cluster](./how-to/install-openframe-onto-a-cluster.md) — the `openframe app install` flow in detail, including `--ref` to deploy a specific branch or release tag
+- [Check OpenFrame Application Status](./how-to/check-openframe-application-status.md) — reading `openframe app status`, `--watch`, and the `--interactive` TUI
+- [Uninstall OpenFrame and Clean up Clusters](./how-to/uninstall-openframe-and-clean-up-clusters.md) — `openframe app uninstall` and `openframe cluster delete`/`cleanup`
+- [Upgrade and Self-Update the OpenFrame CLI](./how-to/upgrade-and-self-update-the-openframe-cli.md) — keeping the CLI itself current via `openframe update`
 
-All applications Synced and Healthy.
-```
+For a deeper understanding of how the CLI is put together internally, see [First Steps](./first-steps.md), the [Architecture Overview](../reference/architecture/overview.md), and the [Ecosystem](../reference/architecture/ecosystem.md) reference. Contributors should also read the [Development Guide](../development/README.md) and [Contributing Guidelines](../development/contributing/guidelines.md) before opening a change.
 
-`openframe app access` prints the ArgoCD admin credentials and how to reach the UI:
-
-```text
-ArgoCD access
-  Username: admin
-  Password: <printed here>
-Open the ArgoCD UI:
-  1. kubectl port-forward -n argocd svc/argocd-server 8080:443
-  2. open https://localhost:8080
-```
-
-> Credentials shown by `openframe app access` are read live from your cluster — there is no default username/password baked into the CLI. Treat the printed password as a secret for that cluster.
-
-Both `app status` and `app access` also support `--output json` or `--output yaml` for scripting, and `app status` additionally supports `--watch` (refreshes in place) and `--interactive` (a k9s-style TUI) when run in a real terminal.
-
-## What `openframe bootstrap` just did
-
-```mermaid
-flowchart TB
-    User[You] --> Bootstrap[openframe bootstrap]
-    Bootstrap --> ClusterCreate[Create k3d cluster]
-    ClusterCreate --> ArgoCDInstall[Install ArgoCD via Helm]
-    ArgoCDInstall --> AppOfApps[Install app-of-apps from git]
-    AppOfApps --> Wait[Wait for Applications to sync]
-    Wait --> Summary[Print summary and access info]
-```
-
-The platform's Helm charts and services come from the separate [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant) repository, which `bootstrap`/`app install` clone at the configured ref (the default branch, or a specific branch/tag via `--ref`).
-
-## Next steps
-
-Once your first cluster is up, a few natural directions:
-
-- Walk through cluster creation and platform installation as two separate, more controllable steps in [Create a new Kubernetes cluster with OpenFrame CLI](./how-to/create-a-new-kubernetes-cluster-with-openframe-cli.md) and [Install the OpenFrame platform onto a cluster](./how-to/install-the-openframe-platform-onto-a-cluster.md).
-- Learn how to check on a running deployment in [Check the status of your OpenFrame cluster and apps](./how-to/check-the-status-of-your-openframe-cluster-and-apps.md).
-- When you're done experimenting, see [Uninstall OpenFrame and delete a cluster](./how-to/uninstall-openframe-and-delete-a-cluster.md).
-- To move to a new version of the CLI or the platform, see [Upgrade OpenFrame CLI and its installed apps](./how-to/upgrade-openframe-cli-and-its-installed-apps.md).
-- For the full command reference and the CLI's internal architecture, see [Architecture Overview](../reference/architecture/overview.md) and [Ecosystem](../reference/architecture/ecosystem.md).
-- If you want deeper background before diving in, read [Introduction](./introduction.md) and [Prerequisites](./prerequisites.md).
-- To build the CLI from source or contribute changes, see [Development](../development/README.md), [Environment setup](../development/setup/environment.md), and [Contributing guidelines](../development/contributing/guidelines.md).
-
-For community support and questions, the project is discussed on the OpenMSP Slack community rather than GitHub Issues or Discussions.
+Questions and discussion happen in the OpenMSP Slack community rather than GitHub Issues — this repository does not use GitHub Issues or Discussions for support.

@@ -1,153 +1,220 @@
+
 # Security
 
-This document covers how the OpenFrame CLI handles authentication to external systems, how it stores and transmits secrets, how it validates input, which classes of vulnerability its architecture defends against, how security is reviewed and tested, and how environment variables and secrets should be managed when developing or operating it.
+OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a standalone Go binary that provisions Kubernetes clusters (k3d locally, EKS/GKE in the cloud via Terraform) and deploys the OpenFrame platform onto them through ArgoCD. It runs with the operator's own cloud and Kubernetes credentials, shells out to Docker/k3d/Helm/Terraform/gcloud/AWS CLI, and downloads and self-updates its own binary from GitHub Releases. Because of that blast radius — it can create cloud infrastructure, read kubeconfigs, and replace its own executable — security here is mostly about **not leaking the credentials it is handed**, **verifying everything it downloads or executes**, and **failing safely** when a command it shells out to goes wrong.
 
-The OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a Go command-line tool. It has no server component of its own, no HTTP API, and no database: its entire attack surface is (1) the credentials and tokens it handles to talk to Docker, Kubernetes, cloud provider APIs and git, and (2) the binaries it downloads and executes on the operator's machine. This document is scoped accordingly — the authentication/authorization patterns below are about the CLI *authenticating to* external systems, not about an application login system, because the CLI does not expose one.
+This document describes the security-relevant patterns actually implemented in this repository: how it authenticates to Git/cloud/Kubernetes, how it avoids writing secrets to disk, how it validates input before shelling out, known risk areas and their mitigations, how the organization's review rules apply to security-sensitive code here, and how environment variables and secrets are handled.
 
-> For the organization-wide vulnerability disclosure process (how to report a vulnerability, response SLAs, scope and supported versions), see the `SECURITY.md` file at the root of this repository. That policy applies to every repository in the flamingo-stack organization, including this one.
+> For how the organization as a whole handles vulnerability reports, supported versions, and disclosure timelines, see `SECURITY.md` at the root of this repository. Report any vulnerability you find to **security@flamingo.run** — never as a public GitHub issue, pull request or community post, per that policy.
 
-## 1. Authentication and authorization patterns
+## Table Of Contents
 
-The CLI never implements its own authentication scheme. Instead it defers to, and re-uses, the authentication already configured for each external system it drives:
+- [Authentication and Authorization Patterns](#authentication-and-authorization-patterns)
+- [Data Encryption and Secure Storage](#data-encryption-and-secure-storage)
+- [Input Validation and Sanitization](#input-validation-and-sanitization)
+- [Common Security Vulnerabilities and Mitigations](#common-security-vulnerabilities-and-mitigations)
+- [Security Testing and Code Review Guidelines](#security-testing-and-code-review-guidelines)
+- [Environment Variables and Secrets Management](#environment-variables-and-secrets-management)
 
-| System | How the CLI authenticates | Where |
+## Authentication and Authorization Patterns
+
+OpenFrame CLI does not implement its own identity system. It is a thin, credential-forwarding client on top of three external identity providers, and its job is to drive their official login flows correctly rather than reimplement authentication:
+
+| Target | Mechanism | Where |
 |---|---|---|
-| Kubernetes | Existing kubeconfig context (`internal/k8s/`), or a `rest.Config` handed back by a cluster provider | `internal/k8s/accessor.go`, `internal/k8s/restconfig.go`, `internal/k8s/contexts.go` |
-| Docker (k3d) | Local Docker daemon socket, same as any other Docker CLI user | `internal/cluster/prerequisites/docker/docker.go` |
-| AWS (EKS) | The caller's AWS CLI identity/profile; Terraform's AWS provider inherits it | `cmd/cluster/aws_identity.go`, `internal/cluster/prerequisites/aws/aws.go`, `internal/cluster/providers/eks/` |
-| GCP (GKE) | `gcloud` login + Application Default Credentials (ADC), with an interactive login flow when missing | `internal/cluster/discovery/auth.go`, `internal/cluster/discovery/gke.go` |
-| Git (app-of-apps chart repo) | HTTP Basic Auth built in-memory from a token, never written to disk or argv | `internal/chart/providers/git/auth.go` |
-| GitHub Releases (self-update) | Unauthenticated HTTPS, verified by checksum + Sigstore/cosign signature instead of a credential | `internal/shared/selfupdate/release.go`, `internal/shared/selfupdate/cosign.go` |
-| ArgoCD (deployed platform) | CLI prints the generated admin password and a `kubectl port-forward` command; the user authenticates directly against ArgoCD's own login | `cmd/app/access.go` |
+| Git (chart repository clone) | HTTP Basic Auth, token-as-password | `internal/chart/providers/git/auth.go` |
+| Google Cloud (GKE) | `gcloud auth login` / `gcloud auth application-default login` | `internal/cluster/discovery/auth.go` |
+| AWS (EKS) | AWS CLI / SDK credential chain | `internal/cluster/prerequisites/aws/aws.go`, `internal/cluster/providers/eks/` |
+| Kubernetes clusters | kubeconfig / `rest.Config` resolution | `internal/k8s/accessor.go`, `internal/k8s/contexts.go`, `internal/k8s/restconfig.go` |
 
-### The gcloud auth flow
+### Git Authentication Without Leaking The Token
 
-`internal/cluster/discovery/auth.go` implements `AuthFlow`, the single login path every GKE-touching command goes through. It is deliberately conservative:
+`internal/chart/providers/git/auth.go` is the clearest example of the pattern this CLI follows for every credential it touches. When cloning the OpenFrame chart repository from `flamingo-stack/openframe-oss-tenant`, a private fork's clone URL may embed a personal access token as userinfo (`https://<token>@host/...`). `extractGitAuth` parses that URL, separates the token from the clean URL, and `buildAuth` hands the token to go-git as an **in-memory** `githttp.BasicAuth` value — never re-embedded in a URL string, never written to argv, never written to a credentials file on disk. The file's own comment states the reasoning directly:
 
-- It **never prompts in a non-interactive session** (CI rule) — `interactive()` checks `sharedUI.IsNonInteractive()`, and a non-interactive run gets an actionable error (e.g. `"gcloud is not authenticated — run 'gcloud auth login'"`) instead of hanging on a prompt.
-- It distinguishes "not authenticated" from "authenticated but token expired": `gcloud auth list` reports an expired account as still `ACTIVE`, so `AuthFlow.hasFreshLogin` forces a real token refresh via `gcloud auth print-access-token --quiet` rather than trusting the account list.
-- Application Default Credentials (needed by Terraform's `google` provider) are checked and requested **separately** from the primary login, because `cluster create --type gke` needs both while `cluster use`/discovery only need the first (`AuthFlow.Ensure(ctx, requireADC bool)`).
-- The actual `gcloud auth login` subprocess is run attached to the real terminal (`os.Stdin`/`os.Stdout`/`os.Stderr`), not through the capturing executor, because the browser-based login flow needs to read and print directly.
+> "Keeping the token OUT of the URL is what keeps it off the process command line and out of any on-disk file ... it is handed to go-git only via an in-memory HTTP basic-auth method ... so it never appears in argv (visible to `ps`/`/proc/<pid>/cmdline`), in a credentials file, nor in process/error output."
 
-### Authorization is delegated, not modeled
+The same file also defines `maskToken`, which replaces every occurrence of the token in a string with `***` before that string is logged or shown to the user — a last line of defense in case the token ends up in an error message from go-git itself. `GitTokenUser` (`"x-access-token"`) is the single conventional username constant used wherever a GitHub PAT is presented, kept in one place rather than duplicated across call sites.
 
-The CLI has no concept of users, roles or permissions of its own. Whatever the operator's kubeconfig, AWS profile, or gcloud account is authorized to do, the CLI can do — nothing more, nothing less. This is intentional: `internal/cluster/providers/eks/templates/main.tf` sets `enable_cluster_creator_admin_permissions = true` precisely so that the identity running Terraform is the same identity later used for `kubeconfig` auth via `aws eks get-token`, avoiding a second IAM/RBAC wiring step to manage.
+In practice, OpenFrame CLI only supports the OSS deployment, which clones a **public** repository and needs no credentials at all — `ConfigurationValidator.ValidateConfiguration` in `internal/chart/services/validation.go` says so explicitly ("The CLI supports only the OSS (oss-tenant) deployment, which deploys from a public repository and requires no credentials, so there is nothing to validate"). The token-handling path in `auth.go` exists for the private-repository case and is exercised defensively even though the default flow never needs it.
 
-When documenting or extending a command, treat "is the current context/profile allowed to do X" as a question for the underlying platform (Kubernetes RBAC, AWS IAM, GCP IAM) to answer, not something to re-implement in the CLI.
+### Cloud Authentication Flows
 
-### Defensive command construction
+`internal/cluster/discovery/auth.go` implements `AuthFlow`, the login flow every GKE-touching command goes through before Terraform or `gcloud` commands run against a cluster:
 
-`cmd/app/app.go` shows a recurring pattern worth following in new commands: the `app` command group installs its own `noPositionalArgs` validator instead of relying on cobra's default `ArbitraryArgs`. The comment in the source explains why this matters for authorization-adjacent safety: without it, `openframe app uninstall my-eks` would silently run against whatever the *current* kube-context happens to be, not the cluster named on the command line — for `uninstall`, that is a destructive mistake, not just a confusing one. Any new subcommand that targets a specific cluster should validate its arguments as strictly.
+1. `AuthStatus` is checked first (`CLIMissing`, `NotAuthenticated`, or authenticated).
+2. In an **interactive** session, the user is asked for consent (`f.confirm`) before any browser-based login is launched — the CLI never launches a login flow silently.
+3. In a **non-interactive** session (CI/automation), it never prompts; it returns an actionable error instead (`"gcloud is not authenticated — run 'gcloud auth login'"`).
+4. `hasFreshLogin` deliberately calls `gcloud auth print-access-token --quiet` rather than trusting `gcloud auth list`, because the comment notes that an expired account is still reported as `ACTIVE` by `list` — the CLI forces a real token refresh to catch expiry early, with a clear hint, instead of surfacing a raw `gcloud`/Terraform error later.
+5. When Terraform needs Application Default Credentials (`requireADC`), `hasADC` probes for them separately and triggers `gcloud auth application-default login` only if missing.
 
-## 2. Data encryption and secure storage
+The equivalent AWS path (EKS) relies on the AWS CLI/SDK's own credential chain rather than OpenFrame CLI managing AWS secrets itself; see `internal/cluster/prerequisites/aws/aws.go` and `internal/cluster/discovery/eks.go` for how cluster discovery authenticates against the account the operator's AWS CLI is already configured for.
 
-The CLI does not run a datastore and does not persist application data. Its "storage" surface is: local config files, the Terraform workspace it manages, and the pinned binaries it downloads.
+### Kubernetes Access Is Read-Mostly and Context-Aware
 
-- **Downloaded binaries are integrity-verified, not encrypted.** `internal/shared/download/verify.go` exposes `VerifyChecksum(data []byte, wantHex string)`, called from `Downloader.FetchVerified`. Every tool the CLI fetches for itself — k3d, Helm, mkcert, Terraform, infracost — is downloaded, hashed, and compared against a pinned SHA-256 digest recorded in `internal/shared/download/pins.go` before it is ever executed. A mismatch aborts the install; nothing is silently trusted because it came from "the internet."
-- **Self-update binaries are signature-verified.** `internal/shared/selfupdate/cosign.go` verifies the CLI's own release artifacts with Sigstore/cosign keyless signatures, anchored via TUF to the public-good Sigstore trust root, before an in-place binary replacement (`internal/shared/selfupdate/update.go`) or rollback (`internal/shared/selfupdate/rollback.go`) occurs. No binary is installed on checksum alone during self-update — both the digest and the signature must check out.
-- **Terraform state and cloud credentials are the Terraform/cloud SDK's own responsibility.** The CLI shells out to Terraform (`internal/cluster/providers/terraform/`) and to the `aws`/`gcloud` CLIs; it does not read, copy, or re-store their credential files. Treat any `~/.aws`, `~/.kube`, or `~/.config/gcloud` content as out of this CLI's custody — it is passed through, not duplicated.
-- **Git credentials are kept in memory only.** See `internal/chart/providers/git/auth.go` in detail below — this is the one place in the codebase where a secret token is actively handled, and it is deliberately never written to disk.
+`internal/k8s/` resolves a `rest.Config` from the operator's existing kubeconfig/context rather than minting or storing its own credentials. `internal/k8s/accessor.go` is explicitly described as performing **read-only cluster inspection** — health checks, resource sufficiency, context resolution — which keeps the blast radius of a misconfigured context limited for status/diagnostic commands.
 
-### The git-token handling pattern (read before touching `auth.go`)
+Because the CLI acts directly on whatever cluster the current kube-context points to, `cmd/app/app.go` enforces a `noPositionalArgs` guard on every `app` subcommand (`install`, `upgrade`, `status`, `access`, `uninstall`). Its comment explains why this matters as an authorization-adjacent control:
 
-`internal/chart/providers/git/auth.go` is the canonical example of "no secret touches disk or argv" in this codebase. Key points from the file, since any future git-auth change should preserve all of them:
+> "Without it cobra defaults to ArbitraryArgs, and `openframe app status my-eks` silently ran against whatever the current kube-context happened to be — for uninstall, destructively so."
 
-```go
-// gitAuth holds credentials extracted from a clone URL together with the
-// cleaned, credential-free URL.
-//
-// Keeping the token OUT of the URL is what keeps it off the process command
-// line and out of any on-disk file (audit I1): it is handed to go-git only via
-// an in-memory HTTP basic-auth method (see buildAuth), so it never appears in
-// argv (visible to `ps`/`/proc/<pid>/cmdline`), in a credentials file, nor in
-// process/error output.
+The fix requires targeting a different cluster explicitly via `--context`, rather than accepting a stray positional argument that looks like a target but is silently ignored. `ui.ShowContextHeader()`, called from the same `PersistentPreRunE`, prints the current kube-context as "the cheapest guard against installing onto the wrong cluster" before any destructive subcommand runs.
+
+```mermaid
+sequenceDiagram
+    participant User
+    participant CLI as cmd/app
+    participant Auth as discovery.AuthFlow
+    participant Cloud as gcloud / AWS CLI
+    participant K8s as internal/k8s
+    participant Cluster as Kubernetes API
+
+    User->>CLI: openframe app install --context my-gke
+    CLI->>CLI: noPositionalArgs check
+    CLI->>Auth: Ensure(ctx, requireADC)
+    Auth->>Cloud: AuthStatus / print-access-token
+    alt not authenticated, interactive
+        Auth->>User: confirm browser login?
+        Auth->>Cloud: gcloud auth login
+    else not authenticated, non-interactive
+        Auth-->>CLI: actionable error, no prompt
+    end
+    CLI->>K8s: resolve rest.Config for context
+    K8s->>Cluster: read-only health check
+    CLI->>Cluster: ArgoCD + app-of-apps install
 ```
 
-`extractGitAuth(rawURL string)` parses any embedded userinfo out of the clone URL (including the common single-field GitHub PAT shorthand, `https://<token>@host`, which it recognizes as a token-only credential rather than silently dropping it), strips it from the URL, and returns a `gitAuth` struct carrying the token only in memory. `buildAuth()` turns that into a `go-git` `http.BasicAuth` method handed directly to the clone call — the token is never interpolated back into a URL string, never passed as a CLI argument, and never written to a credentials file. `maskToken(s, token string)` is provided specifically so that any log or error message that might echo the clone URL has the token replaced with `***` before it is ever printed.
+## Data Encryption and Secure Storage
 
-If you add a new git operation, route its auth through this same `gitAuth`/`buildAuth` pair rather than constructing a `user:token@host` URL by hand — that is exactly the pattern this file exists to avoid.
+OpenFrame CLI does not operate its own data store or database, so "encryption at rest" in the traditional sense does not apply to it the way it would to a backend service. The security-relevant storage concerns here are instead: credentials in memory vs. on disk, checksum/signature verification of downloaded artifacts, and TLS for outbound network calls.
 
-### Redaction at the executor boundary
+### Credentials Stay In Memory, Not On Disk
 
-Secrets can also leak through command output, not just through storage. `internal/shared/redact/redact.go` exposes `Redact(s string)`, called from two places:
+As described above, `internal/chart/providers/git/auth.go` is the canonical example: a Git PAT is parsed out of a URL, used to build an in-memory `githttp.BasicAuth`, and never serialized to a credentials file, environment dump, or log line in cleartext. The same discipline is expected of any new code that handles a secret: hold it in a local variable scoped as narrowly as possible, pass it through typed parameters rather than global state, and mask it (see `internal/shared/redact/redact.go` below) before it can reach any output stream.
 
-- `internal/chart/providers/helm/manager.go` (`HelmManager.InstallArgoCDWithProgress`) — scrubbing Helm's own streamed output before it reaches the terminal.
-- `internal/shared/executor/executor.go` (`RealCommandExecutor.ExecuteWithOptions`) — scrubbing the output of *every* shelled-out command (Docker, k3d, Helm, Terraform, gcloud, AWS CLI) that runs through the executor abstraction.
+### Checksum and Signature Verification Of Downloaded Binaries
 
-Because redaction is wired into the executor itself rather than into each individual call site, any new command that goes through `executor.CommandExecutor` gets this scrubbing for free. Prefer the executor abstraction over a raw `os/exec` call for exactly this reason — see `internal/shared/executor/executor.go` and its mock in `internal/shared/executor/mock.go`, used so tests never need network access or real credentials.
+The CLI downloads several third-party binaries at runtime — k3d, Helm, mkcert, Terraform, infracost — rather than requiring the operator to install them manually. `internal/shared/download/verify.go` defines `VerifyChecksum(data []byte, wantHex string)`, called from `Downloader.FetchVerified`, which is the single gate every downloaded artifact passes through before it is written to disk or executed. `internal/shared/download/pins.go` pins each tool to an exact version rather than "latest," so a download's checksum can be checked against a known-good value instead of trusting whatever a mutable "latest" tag currently resolves to.
 
-## 3. Input validation and sanitization
+The architecture overview is explicit about why this matters: binaries are "pinned to exact versions and checksum-verified before use — never via an unverified `curl | bash` pattern." The CLI's own self-update path (`internal/shared/selfupdate/`) goes one step further: `internal/shared/selfupdate/cosign.go` verifies the downloaded release binary's signature using Sigstore/cosign keyless verification before `internal/shared/selfupdate/update.go` replaces the running executable, and `internal/shared/selfupdate/rollback.go` provides an offline path back to the previous binary if an update is bad.
 
-Because the CLI's primary job is assembling arguments for other programs (`docker`, `k3d`, `helm`, `terraform`, `gcloud`, `aws`) and for Kubernetes/git/HTTP clients, its validation concerns are different from a typical web application: the goal is to stop user-supplied strings from being interpreted as additional shell arguments, additional Terraform resources, or a redirect to an unintended destination.
+```mermaid
+flowchart LR
+    Release["GitHub Releases"] --> Fetch["download.Downloader.FetchVerified"]
+    Fetch --> Checksum["download.VerifyChecksum"]
+    Checksum -->|mismatch| Abort["abort, no write to disk"]
+    Checksum -->|match| Pins["pinned version written to disk"]
+    SelfUpdate["selfupdate.Updater"] --> CosignCheck["cosign.go signature verification"]
+    CosignCheck -->|fails| Rollback["rollback.go: keep previous binary"]
+    CosignCheck -->|passes| Replace["replace running binary"]
+```
 
-Patterns to follow, found in the material:
+### No Local Secret Store
 
-- **Fixed argv, no shell interpolation.** `internal/cluster/discovery/auth.go` builds the `gcloud` login subprocess with `osexec.CommandContext(ctx, "gcloud", args...)`, annotated `#nosec G204 -- fixed argv assembled by this package, no user input`. The argument list is constructed by the package itself from known-safe literals (`"auth", "login"`, `"auth", "application-default", "login"`) — never by splicing user input into a command string. Any new subprocess invocation should follow the same shape: a fixed verb plus a `[]string` built from validated, typed values, never a string passed to a shell.
-- **Required positional/flag validation before action.** `cmd/app/app.go`'s `noPositionalArgs` function is a validation gate run in `PersistentPreRunE`, rejecting any unexpected positional argument with an error that names the correct flag (`--context`) to use instead. This both prevents a confusing silent fallback and closes the "ran against the wrong cluster" class of mistake described above.
-- **Pinned, not operator-supplied, download sources and digests.** `internal/shared/download/pins.go` hard-codes the versions and SHA-256 digests for every tool the CLI downloads. The URL and digest to fetch are not assembled from user input at runtime, which removes an entire class of "fetch whatever this flag says and trust it" vulnerability.
-- **Config validation is explicit, even when currently a no-op.** `internal/chart/services/validation.go`'s `ConfigurationValidator.ValidateConfiguration` is the dedicated seam for validating `openframe-helm-values.yaml` in non-interactive mode. Today it returns `nil` because the CLI only supports the OSS (`oss-tenant`) deployment, which uses a public repository and needs no credentials — but the seam exists precisely so that if a future deployment mode accepts credentials or custom values, validation has a single, already-wired place to live rather than being bolted on ad hoc.
-- **Terraform inputs are typed, not interpolated strings.** Both `internal/cluster/providers/eks/templates/main.tf` and `internal/cluster/providers/gke/templates/main.tf` declare every CLI-supplied value (`cluster_name`, `region`, `instance_type`, node counts, etc.) as a typed Terraform `variable`, passed through `terraform.tfvars.json`. There is no string-built HCL; malformed or unexpected values fail Terraform's own type checking before `apply` runs.
+OpenFrame CLI does not maintain its own secrets vault, keychain integration, or encrypted local store. It relies entirely on the credential stores already managed by the tools it shells out to — the operator's `gcloud` and AWS CLI configuration, their kubeconfig, their Git credential helper. This is a deliberate scope boundary: adding a new local secret store would be a significant security surface increase and is not a pattern present anywhere in the current codebase.
 
-When adding a new flag that flows into a subprocess call, a Terraform variable, or a file path, validate its shape (allowed characters, expected format) before it reaches the executor or template layer, and prefer extending the existing `models.ClusterType`/flag-parsing structures in `internal/cluster/models/flags.go` and `internal/shared/flags/flags.go` over inventing a new ad hoc parser.
+## Input Validation and Sanitization
 
-## 4. Common security vulnerabilities and mitigations
+Because this CLI's primary job is to construct and run external commands (`docker`, `helm`, `k3d`, `terraform`, `gcloud`, `aws`) and to generate configuration files that those tools then execute, the most important "input validation" category here is **preventing injected arguments from becoming injected commands.**
 
-| Vulnerability class | How it could show up here | Mitigation already in place |
+### Fixed Argument Vectors, No Shell Interpolation
+
+`internal/cluster/discovery/auth.go`'s `runLogin` function builds the `gcloud auth login` invocation directly with `os/exec.CommandContext`, with an explicit `#nosec G204` annotation and the justification inline: **"fixed argv assembled by this package, no user input."** This is the pattern the codebase follows throughout: command arguments are built as a `[]string` slice from known, internally-constructed values — never by formatting user input into a shell string and invoking a shell interpreter. `internal/shared/executor/executor.go`'s `CommandExecutor` abstraction (and its `mock.go` counterpart used in tests) is the single chokepoint through which every shelled-out command passes, which makes this pattern auditable in one place rather than scattered across call sites.
+
+### Terraform Variables Are Typed, Not String-Templated
+
+The Terraform root modules in `internal/cluster/providers/eks/templates/main.tf` and `internal/cluster/providers/gke/templates/main.tf` declare every input as a typed Terraform `variable` (`cluster_name`, `region`, `instance_type`, `min_nodes`, etc.) with explicit defaults. The CLI's `internal/cluster/providers/terraform/` package writes these as `terraform.tfvars.json` rather than interpolating user-supplied strings directly into `.tf` source — keeping cluster names, instance types, and node counts as data passed to Terraform's own typed variable system rather than as text injected into HCL.
+
+### Exact-Pin Dependency Versions As A Form Of Input Control
+
+The EKS Terraform template pins module versions exactly (`terraform-aws-modules/eks/aws` at `21.24.1`, `terraform-aws-modules/vpc/aws` at `6.6.1`) rather than using a floating constraint. The template's own comment explains the security/stability reasoning: a floating `"~> 21.0"` constraint once resolved to a new minor version whose changed defaults broke cluster creation three separate ways — no bootstrapped addons, an IMDS hop limit of `1` that cut off the EBS CSI driver's metadata access, and a gated `kubernetes_version` data source. Pinning exactly is treated here as a supply-chain control: nothing about what gets applied to the operator's cloud account changes without a deliberate version bump reviewed by a human.
+
+### Preflight and Configuration Validation
+
+`internal/chart/services/validation.go`'s `ConfigurationValidator.ValidateConfiguration` runs before a non-interactive chart install proceeds, and `internal/chart/services/preflight.go` performs preflight checks ahead of `InstallChartsWithConfigContext`. `cmd/app/app.go`'s `noPositionalArgs` (described above under authorization) is itself a form of input validation: it rejects any stray positional argument instead of silently accepting it as a no-op, closing a class of "did what I typed but not what I meant" bugs that would otherwise run a destructive command against the wrong target.
+
+## Common Security Vulnerabilities and Mitigations
+
+The table below maps the vulnerability classes relevant to a CLI that shells out, downloads binaries, and self-updates, to the concrete mitigation present in this repository.
+
+| Vulnerability Class | Risk In This CLI | Mitigation In This Repository |
 |---|---|---|
-| Command injection | A flag value spliced into a shell string before exec | Fixed argv construction (`osexec.CommandContext(ctx, "gcloud", args...)`), `#nosec G204` only where argv is provably fixed; all other subprocesses go through `internal/shared/executor` |
-| Secret leakage via logs/output | A token echoed in a cloned-URL error, a verbose Helm/Terraform log line | `redact.Redact` wired into `RealCommandExecutor.ExecuteWithOptions` and `HelmManager.InstallArgoCDWithProgress`; `maskToken` in `internal/chart/providers/git/auth.go` |
-| Secret leakage via process list or disk | A `user:token@host` URL passed as a CLI argument or written to a credentials file | `gitAuth`/`buildAuth` keep the token in memory only, handed to `go-git` as an `http.BasicAuth` value, never interpolated into a URL string |
-| Supply-chain compromise of a downloaded tool | A compromised or tampered k3d/Helm/Terraform/mkcert/infracost binary | SHA-256 pinning (`internal/shared/download/pins.go`) verified by `VerifyChecksum` before any pinned binary is used; never fetched via an unverified `curl \| bash` |
-| Supply-chain compromise of the CLI's own binary | A tampered `openframe` release artifact during self-update | Sigstore/cosign signature verification (`internal/shared/selfupdate/cosign.go`) in addition to checksum verification, anchored to the public Sigstore trust root |
-| Wrong-cluster / wrong-context destructive action | A command silently operating on the current kube-context instead of the named target | `noPositionalArgs` validation in `cmd/app/app.go`; `ui.ShowContextHeader()` prints the active kube-context before any destructive subcommand runs |
-| Retrying a destructive or already-failed operation inappropriately | A transient-looking error string inside pod logs/events triggering an unwanted retry of an already-applied install | `NonRetryableError` interface in `internal/shared/errors/retry_policy.go`, checked *before* the substring-based transient classification, so an explicit "never retry" marking always wins |
-| Overbroad cloud IAM surface from a floating module version | A Terraform module version bump silently changing security-relevant defaults (e.g. IMDS hop limit, default addons) | Exact (non-range) pins on the `terraform-aws-modules/eks/aws` and `terraform-aws-modules/vpc/aws` module versions in `internal/cluster/providers/eks/templates/main.tf`, bumped deliberately with a full create/delete pass, per the comment in that file |
-| IMDS credential exposure to workload pods | A node's instance-metadata service reachable with a weak hop limit, letting a pod on an overlay network reach node credentials unexpectedly | `metadata_options.http_tokens = "required"` (IMDSv2 only) with a deliberately chosen `http_put_response_hop_limit = 2` in `internal/cluster/providers/eks/templates/main.tf`, scoped to let the EBS CSI controller authenticate without granting broader access |
-| Public exposure of a cluster's nodes | GKE nodes with public IPs reachable directly from the internet | `enable_private_nodes = true`, `enable_private_endpoint = false` plus a dedicated Cloud NAT for egress in `internal/cluster/providers/gke/templates/main.tf` — nodes have no external IP, only the API endpoint remains public so the operator's machine can reach it without a VPN |
-| Exit-code laundering masking a failed external command | A failed `helm`/`terraform` invocation reported to automation as a generic failure (exit 1) instead of its real code | `executor.CommandError` preserves the original exit code end-to-end; `main.exitCode()` unwraps it via `errors.As` so CI can distinguish failure types (rule `OPENFRAM-005`) |
+| Command injection | User-controlled cluster names / refs reaching a shell | Argument slices built internally (`#nosec G204` sites document "fixed argv, no user input"); `executor.CommandExecutor` as the single execution chokepoint |
+| Credential leakage via argv/logs | Git PAT, cloud tokens appearing in `ps`, process error output, or logs | `internal/chart/providers/git/auth.go` keeps the token in memory only; `maskToken` redacts it from any string it might appear in; `internal/shared/redact/redact.go`'s `Redact` function is called from `helm.HelmManager.InstallArgoCDWithProgress` and `executor.RealCommandExecutor.ExecuteWithOptions` to scrub output before it is shown |
+| Unverified binary downloads (supply-chain) | A compromised or tampered k3d/Helm/Terraform/mkcert/infracost binary | `download.VerifyChecksum`, called from `Downloader.FetchVerified`, checked against pinned-version checksums before any binary is written to disk |
+| Unverified self-update (supply-chain) | A malicious or corrupted release binary replacing the CLI itself | `internal/shared/selfupdate/cosign.go` performs Sigstore/cosign keyless signature verification before `update.go` installs a new binary; `rollback.go` provides a safe path back |
+| Silent command failure / exit-code loss | A failed `helm`/`terraform`/`k3d` call reported to the OS as a generic success or generic failure | `main.go`'s `exitCode` unwraps `executor.CommandError` to preserve the exact exit code, per rule `OPENFRAM-005` below |
+| Retrying a destructive operation that should not be retried | Blind substring-based retry re-running an already-partially-applied install | `internal/shared/errors/retry_policy.go` defines a `NonRetryableError` marker that wins over every other signal, specifically because "an app-wait failure embeds pod logs and events, whose content routinely contains transient-looking phrases ... retrying it would reinstall an already-installed ArgoCD" |
+| Acting on the wrong cluster | A stray positional argument silently targeting the current kube-context instead of the intended one | `cmd/app/app.go`'s `noPositionalArgs` rejects it explicitly and names `--context` as the correct mechanism; `ui.ShowContextHeader()` prints the active context before any destructive subcommand |
+| Terraform drift from unreviewed upstream module changes | A floating module version constraint silently changing cluster behavior (networking, addons, IMDS hop limit) on the next `create` | Exact version pins in `internal/cluster/providers/eks/templates/main.tf` / `internal/cluster/providers/gke/templates/main.tf`, bumped deliberately with a full create/delete pass re-run |
+| Project-scope Terraform state collisions | Multiple cluster workspaces in a shared GCP project fighting over the same `google_project_service` resource and each planning its removal on destroy | The GKE template deliberately does **not** manage project API enablement as a Terraform resource; it is enabled by the CLI once, outside any per-cluster workspace |
+| Cloud nodes with unintended public exposure | GKE nodes with external IPs violating `constraints/compute.vmExternalIpAccess` org policy | `enable_private_nodes = true` / `enable_private_endpoint = false` in the GKE template, with Cloud NAT for egress |
 
-### A note on `#nosec` annotations
+### Error Handling As A Security Property
 
-The codebase does use `#nosec` to suppress a static-analysis finding in exactly one place shown in this material (`internal/cluster/discovery/auth.go`, `G204`), and does so with an inline justification ("fixed argv assembled by this package, no user input"). Any new `#nosec` suppression should carry the same kind of specific, verifiable justification — not a blanket silencing of the linter — so a reviewer can confirm the claim against the surrounding code.
+`internal/shared/errors/retry_policy.go` is worth calling out on its own: the `ExponentialBackoffPolicy.ShouldRetry` logic is layered so that an explicit `NonRetryableError` marker always wins, ahead of both the structural `classifyTransient` check (timeouts, connection resets, Kubernetes API conflicts) and the final substring-matching fallback against a shelled-out tool's stderr text. The ordering matters for safety: a substring match alone on arbitrary tool output is not a sound basis for deciding whether to retry a cluster-mutating operation, so anything that must never be retried is required to say so explicitly rather than relying on its error text not accidentally matching a retryable phrase.
 
-## 5. Security testing and code review guidelines
+## Security Testing and Code Review Guidelines
 
-### Active review rules
+### Review Rules Enforced On Security-Sensitive Files
 
-This repository's automated reviewer enforces a set of structural rules that double as security guardrails even though most are framed as architecture conventions. The ones most relevant to security-sensitive changes:
+The organization's automated reviewer enforces the following rules against this repository; several apply directly to the files discussed in this document (`internal/chart/providers/git/auth.go`, `internal/shared/redact/redact.go`, `internal/shared/selfupdate/cosign.go`, and more broadly every Go file):
 
-- **OPENFRAM-005** — external-command exit codes must be preserved through `executor.CommandError`, never collapsed to a generic `1`. This matters for automation correctness and for not hiding *which* external tool failed and why.
-- **OPENFRAM-004** — an error that has already been shown to the user must be wrapped in `sharedErrors.AlreadyHandledError` before it propagates to `main`, so it is not printed twice. Relevant to security review because a double-printed error can obscure the actual failure reason (including a security-relevant one) in long output.
-- **OPENFRAM-007** — all user-facing output must go through `pterm` printers or `internal/shared/ui`, never raw `fmt.Print*` to stdout. This is what lets `--silent` and `--plain` modes, and the redaction machinery, apply consistently; a stray `fmt.Println` of command output is exactly the kind of gap that could leak an unredacted secret.
-- **FLEETMDM-002-2** — every error returned from a called function must be wrapped with `fmt.Errorf("...: %w", err)` at the call boundary. Preserving context on errors matters for diagnosing security-relevant failures (auth failures, verification failures) without having to reproduce them.
-- **FLEETMDM-001** — any edit to a file that originates from upstream `fleetdm/fleet` must be wrapped in `// >>> OPENFRAME(<slug>): <why>` / `// <<< OPENFRAME(<slug>)` sentinel comments, naming a doc under `openframe/docs/`. This applies to the files in this security-sensitive area (`internal/chart/providers/git/auth.go`, `internal/shared/redact/redact.go`, `internal/shared/selfupdate/cosign.go`, `internal/shared/download/verify.go`) and exists so that upstream syncs do not silently clobber fork-specific security logic such as the git-token handling or checksum verification described above.
+- **OPENFRAM-004** — Errors that have already been displayed to the user must be wrapped with `sharedErrors.AlreadyHandledError` before being returned up to `main`. This is a correctness rule with a security angle: it prevents a security-relevant error (an auth failure, a checksum mismatch) from being printed twice or swallowed by double-handling.
+- **OPENFRAM-005** — External-command exit codes must be preserved through `executor.CommandError`, not collapsed to a generic `1`. A silently-collapsed exit code would hide whether a destructive external command (`terraform apply`, `helm upgrade`) actually succeeded.
+- **FLEETMDM-002-2** — Every error returned from a called function must be wrapped with `fmt.Errorf("<context>: %w", err)`. Context-free errors make it harder to diagnose a security-relevant failure (which auth step failed, which checksum mismatched).
+- **OPENFRAM-007** — All user-facing output must go through `pterm` printers or `internal/shared/ui`, never raw `fmt.Print*` to stdout. This matters for secrets handling specifically: ad hoc `fmt.Println` calls bypass the `--silent`/`--plain` output modes and any redaction wrapping those modes apply.
+- **OPENFRAM-001** — Cross-package imports that would collide on their last path segment (e.g. two different `config`, `ui`, or `errors` packages) must carry a disambiguating alias. Relevant to security review because an unclear import (is this `sharedErrors` or a chart-local `errors`?) makes it harder to verify which error-handling or redaction path a given line actually calls.
+- **OPENFRAM-002** / **OPENFRAM-002-11** — Service types (including auth- and credential-handling services such as `AuthFlow`) must be unexported structs instantiated only through a `New<Name>` constructor, with dependencies injected rather than derived internally. This keeps credential-handling collaborators (an executor, a confirm callback, a login runner) explicit and swappable for tests, rather than reached for via global state.
+- **FLEETMDM-001** — Any edit to a file that originates from upstream `fleetdm/fleet` must be wrapped in `// >>> OPENFRAM(<slug>): <why>` / `// <<< OPENFRAM(<slug>)` sentinel comments, net-new fork-only code exempted. This rule is scoped to files shared with the FleetMDM upstream and is primarily a maintainability control, but it also means security-motivated fork patches stay clearly attributable during upstream syncs rather than silently lost or reverted.
 
-When changing any file under `internal/chart/providers/git/`, `internal/shared/redact/`, `internal/shared/selfupdate/`, or `internal/shared/download/`, check these rules deliberately before opening a PR — they are the review rules the automated reviewer applies to exactly that area.
+When writing or reviewing code that touches authentication, credential handling, command execution, or downloaded/self-updating binaries, check `get_code_rules` for this repository before submitting a change — the rules above are the organization's enforced baseline, not a suggestion.
 
-### Testing patterns to reuse
+### What To Look For In Review
 
-- **Mock the executor, never shell out in tests.** `internal/shared/executor/mock.go` provides a mock `CommandExecutor` so unit and integration tests exercise command-construction logic (including the fixed-argv patterns above) without actually invoking `docker`, `helm`, `terraform`, `gcloud` or `aws`, and without needing real credentials in CI.
-- **Integration tests drive the real CLI binary.** `tests/integration/common/cli_runner.go` and `tests/integration/common/cluster_management.go` show the pattern for end-to-end coverage of cluster lifecycle commands; `tests/integration/common/dependencies.go` manages prerequisite tool state for those runs.
-- **Shared assertion/test helpers.** `tests/testutil/assertions.go`, `tests/testutil/command_assertions.go`, and `tests/testutil/flag_contract.go` centralize common checks (including flag validation contracts) — extend these rather than duplicating assertion logic when adding tests for a new security-relevant flag or command guard.
-- **Retry-policy classification is unit-testable in isolation.** Because `classifyTransient` in `internal/shared/errors/retry_policy.go` is a pure function over error types (not a string match), and the `NonRetryableError`/`RecoverableError` interfaces are explicit contracts, tests can assert retry/no-retry behavior for a given error shape directly — valuable for confirming that a failed signature or checksum verification is never silently retried into a bypass.
+- **Any new secret or token**: does it ever get formatted into a URL string, a log line, or a `fmt.Print*` call? It should follow the `auth.go` pattern — parsed once, held in a typed struct field, passed only through typed function parameters, and masked (via `redact.Redact` or a local equivalent of `maskToken`) before it can reach output.
+- **Any new `os/exec` call**: does the argument slice contain anything derived from user input without having passed through a typed, validated structure first (a Terraform variable, a cobra flag with its own validation, a known enum like cluster type)? If a `#nosec` annotation is needed, the comment must state why the argv is fixed/safe, following the existing convention in `auth.go`.
+- **Any new downloaded or self-replacing binary**: does it go through `download.VerifyChecksum` (and, for self-update, cosign verification) before being written to disk or executed? A new tool integration that skips this check reintroduces the `curl | bash` risk the rest of the codebase deliberately avoids.
+- **Any change to retry behavior**: does a newly-retryable error path risk re-running a partially-applied, cluster-mutating operation? If so, it likely needs the `NonRetryableError` marker rather than relying on substring text not matching.
+- **Any new cluster-targeting command**: does it respect the current `--context`/kube-context convention, or could a stray argument silently redirect it, as `noPositionalArgs` was added to prevent?
 
-For broader testing conventions beyond the security-specific points above, see this repository's testing documentation.
+Automated test coverage for these paths lives alongside the integration test helpers in `tests/integration/common/cli_runner.go` and `tests/integration/common/cluster_management.go`, and the shared assertion helpers in `tests/testutil/`. These exercise command behavior (including flag contracts, via `tests/testutil/flag_contract.go`) against the mock executor in `internal/shared/executor/mock.go`, which lets destructive or credential-touching flows be tested without invoking real cloud APIs or real Git/Kubernetes credentials. For broader guidance on the test suite's structure, see the testing documentation at `../testing/README.md`.
 
-## 6. Environment variables and secrets management
+## Environment Variables and Secrets Management
 
-The CLI itself does not require application secrets to run its default (OSS/k3d) path — `ConfigurationValidator.ValidateConfiguration` in `internal/chart/services/validation.go` is a no-op precisely because the OSS tenant deployment clones a public repository and needs no credentials. Secrets enter the picture only when:
+### No Secrets Are Defined As CLI Environment Variables
 
-1. **A private chart/app-of-apps repository is used.** In that case a git token is supplied to `internal/chart/providers/git/auth.go` via the clone URL's userinfo (or the `https://<token>@host` shorthand) and is handled exactly as described in section 2 above — extracted once, held in memory, never written to disk, masked in any output via `maskToken`.
-2. **Cloud provider credentials are needed (EKS/GKE).** These are never read or stored by the CLI directly. For AWS, the CLI relies on the ambient AWS CLI/SDK credential chain (profiles, environment variables such as standard AWS credential variables, or instance/role credentials) consumed directly by Terraform's `aws` provider and the `aws` CLI (`internal/cluster/prerequisites/aws/aws.go`, `cmd/cluster/aws_identity.go`). For GCP, `internal/cluster/discovery/auth.go` drives `gcloud auth login` and `gcloud auth application-default login` so credentials live in the standard gcloud credential store, not in a CLI-managed file.
-3. **ArgoCD admin access.** `cmd/app/access.go` retrieves and prints the ArgoCD-generated admin password for the deployed cluster along with the `kubectl port-forward` command needed to reach it. This password is generated and stored by ArgoCD itself (inside the cluster, as a Kubernetes Secret) — the CLI only reads and displays it; refer to your environment's ArgoCD configuration rather than a document like this one for the current value.
-4. **Signing the CLI's own release artifacts.** `scripts/sign-binary.sh` is part of the release pipeline that produces the signed binaries verified by `internal/shared/selfupdate/cosign.go` at update time. Day-to-day development and use of the CLI does not require running this script or holding its signing material — it is a release-time concern, not a runtime one.
+OpenFrame CLI does not define its own application-level secret environment variables (no API keys, no database passwords) — it is a client tool, not a server, and it has no datastore of its own to protect with a connection secret. The environment-related configuration that does exist is for **behavior**, not secrets:
 
-### Practical guidance for contributors
+- `internal/shared/config/envbool.go` resolves boolean-style environment toggles.
+- `internal/shared/config/system.go` and `internal/shared/config/transport.go` resolve system- and transport-level configuration (such as HTTP transport settings) from the environment.
+- `internal/shared/flags/flags.go` defines the global CLI flags (`--silent`, `--verbose`, `--non-interactive`, `--output`) that several of the patterns above key off of.
 
-- Never hard-code a token, password, or API key into a `_test.go` file, a fixture, or a committed Terraform `.tfvars`. Use the `internal/shared/executor` mock and `tests/testutil` helpers so tests do not need real credentials at all.
-- If a change needs to pass a new secret through to a subprocess or an HTTP client, follow the `gitAuth` pattern: parse/accept it once, hold it only in memory, hand it to the library via an in-memory auth object, and never place it in a URL, a file, or a subprocess argument list.
-- If a change adds new output that might echo a URL, header, or environment value that could carry a credential, route it through `internal/shared/redact` before it reaches `internal/shared/executor` or a `pterm` printer, following the existing call sites in `helm/manager.go` and `executor.go`.
-- Treat any new pinned download (a new tool the CLI fetches for itself) as requiring an entry in `internal/shared/download/pins.go` with a verified SHA-256 digest — never add an unpinned or unverified download path.
-- For cloud infrastructure changes, keep Terraform module versions as exact pins (as both `main.tf` templates already do) rather than version ranges, and re-run a full create/delete pass when bumping one, since a changed default (as documented in the EKS template's comments) can silently alter the security posture of the resulting cluster.
+### Credentials Come From The Tools The CLI Shells Out To, Not From Its Own Env Vars
 
-For environment setup unrelated to secrets (installing prerequisite tools, configuring a local development environment), see this repository's environment and local development setup documentation.
+Every credential this CLI actually uses belongs to another tool's own configuration, which OpenFrame CLI reads indirectly by invoking that tool rather than by reading its secret material directly:
+
+- **Git tokens**: embedded in the clone URL the CLI is given (handled in-memory as covered above), or the ambient Git credential helper the operator already has configured.
+- **Google Cloud credentials**: wherever `gcloud` itself stores them after `gcloud auth login` / `gcloud auth application-default login` — OpenFrame CLI only invokes `gcloud`, it does not read or copy Google's credential files.
+- **AWS credentials**: the AWS CLI/SDK's standard credential chain (environment, shared config, instance role, etc.) — again accessed by invoking `aws`/the AWS SDK, not by the CLI maintaining its own copy.
+- **Kubernetes credentials**: the operator's existing kubeconfig, resolved per-context by `internal/k8s/contexts.go` and `internal/k8s/restconfig.go`.
+
+This design means OpenFrame CLI has very little of its own secret state to lose: compromising the CLI's own process memory or binary does not, by itself, yield a durable secret store, because it keeps none. The actual sensitive material always lives in — and is protected by — the underlying tool's own established mechanism (`gcloud`'s credential store, the AWS credential chain, the user's kubeconfig, the Git credential helper).
+
+### Guidance For Anyone Extending This CLI
+
+> **Never** add a new environment variable that carries a raw secret value for OpenFrame CLI's own use (such as `OPENFRAME_API_TOKEN`) without first checking whether the underlying tool (gcloud/AWS CLI/Git/Helm) already exposes an equivalent credential mechanism the CLI can delegate to instead, following the existing pattern.
+
+If a future feature genuinely requires the CLI to hold a secret of its own (for example, a token to call an OpenFrame-specific backend), it should follow the pattern already established in `internal/chart/providers/git/auth.go`:
+
+1. Parse or accept the secret into a narrowly-scoped struct field, never a package-level variable.
+2. Pass it only through typed constructor/function parameters — consistent with rule `OPENFRAM-002-11`'s requirement that external dependencies be injected via constructor parameters, not derived internally or read from ambient global state.
+3. Never format it into a URL, log line, or any `fmt.Print*`/`pterm` output without masking it first (follow `maskToken` / `internal/shared/redact/redact.go`'s `Redact`, which is already called from `helm.HelmManager.InstallArgoCDWithProgress` and `executor.RealCommandExecutor.ExecuteWithOptions` to scrub command output before it reaches the terminal).
+4. Never write it to a file on disk as part of normal operation.
+
+For the general environment setup needed to build and run this CLI (not secrets, just toolchain configuration), see `../setup/environment.md` and `../setup/local-development.md`.
+
+## Summary
+
+OpenFrame CLI's security model is best understood as **delegation with verification**: it delegates authentication to the cloud/Git/Kubernetes tools that already own it, and it adds verification at the boundaries it does control — checksum-verifying every binary it downloads, signature-verifying its own self-update, masking tokens before they can reach output, preserving exit codes and error context so failures are diagnosable, and gating destructive commands behind explicit targeting rather than ambient state. The concrete entry points to read first when working on anything security-sensitive in this repository are `internal/chart/providers/git/auth.go`, `internal/shared/redact/redact.go`, `internal/shared/download/verify.go`, `internal/shared/selfupdate/cosign.go`, `internal/cluster/discovery/auth.go`, and `cmd/app/app.go`'s `noPositionalArgs`.
+
+For the overall architecture these pieces sit inside, see `../architecture/README.md` and `../../reference/architecture/overview.md`.

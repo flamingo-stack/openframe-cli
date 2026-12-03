@@ -1,185 +1,210 @@
 
 # Testing
 
-OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a Go service with no downstream consumers and no upstream internal dependencies recorded in the organization's code graph (coverage is `full`, so this is confirmed, not a gap). Its test suite is entirely self-contained: unit tests against the command tree and internal packages, a CLI invocation matrix against the real built binary, and a separate integration suite gated behind a build tag for scenarios that need Docker/k3d.
+OpenFrame CLI (`github.com/flamingo-stack/openframe-cli`) is a standalone Go binary — it publishes no artifact other than the CLI itself, and per the organization's dependency graph it has no recorded upstream dependencies or downstream consumers. That means its test suite is the primary safety net for the whole tool: there is no consuming service to catch a regression downstream. The platform application code this CLI deploys lives in the separate [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant) repository and is out of scope here — this document covers only how `flamingo-stack/openframe-cli` itself is tested.
 
-This repository is the CLI that provisions Kubernetes clusters and installs the OpenFrame platform. The platform's application code itself lives in the separate [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant) repository — its tests are out of scope here.
+> **Note:** This repository has no `package.json` or `pom.xml` — it is a pure Go module (`go.mod`, `go 1.26.0`, toolchain `go1.26.5`). All testing uses the standard Go toolchain (`go test`) plus `testify` for assertions.
 
-> This document covers Go testing for the `openframe-cli` module. For the broader development workflow, see [Development](../README.md); for local environment setup, see [Local Development](../setup/local-development.md).
+## Test Structure and Organization
 
-## Test structure and organization
+Tests in this repository fall into three layers, matching three different confidence levels and three different costs to run:
 
-Tests live in three places, each with a distinct purpose:
-
-| Location | Scope | Build tag | Runs with |
+| Layer | Location | What it exercises | External dependencies |
 |---|---|---|---|
-| `*_test.go` next to the code it tests (`cmd/**`, `internal/**`, root) | Unit tests of commands, services, and internal packages | none | `go test` / `make test-unit` |
-| Root-level `cli_matrix_test.go`, `main_test.go` | Builds the real binary and exercises it as a black box (exit codes, stdout/stderr, flag parsing) | none | `go test` (builds the binary itself) |
-| `tests/integration/**/*_test.go` | End-to-end scenarios that create real k3d clusters and shell out to real external binaries | `integration` | `make test-integration` |
-| `tests/testutil/` | Shared test helpers (assertions, flag-contract checks, mock executor wiring) — not tests themselves | none | imported by other tests |
+| Unit tests | `*_test.go` next to the code, e.g. `cmd/root_test.go`, `cmd/app/app_test.go`, `main_test.go` | Individual functions, command structure, flag parsing, error handling | None — uses `executor.MockCommandExecutor` |
+| CLI matrix tests | `cli_matrix_test.go` (root package) | The real, built binary invoked with a spread of argument combinations | None — no docker/k3d/helm, no network, no cluster |
+| Integration tests | `tests/integration/common/` helpers (`cli_runner.go`, `cluster_management.go`, `dependencies.go`) | Real cluster lifecycle via k3d/Docker/kubectl/helm | Docker, k3d, kubectl, helm must be installed and running |
 
-### Unit tests co-located with source
+### Unit Tests
 
-Unit tests sit beside the code they exercise, following Go convention. Examples from the material:
+Unit tests sit beside the code they cover, following Go convention (`foo.go` → `foo_test.go`). Representative examples from the material:
 
-- `cmd/root_test.go` — root command structure, version string composition (`TestGetRootCmd`), VCS metadata backfill (`TestBackfillFromVCS`), and the `--verbose`/`--silent` debug-output wiring (`TestVerboseEnablesDebugOutput`).
-- `cmd/contract_test.go` — freezes the root command's persistent-flag and top-level subcommand surface (`TestRootContract_PersistentFlags`, `TestRootContract_TopLevelSubcommands`).
-- `cmd/help_matrix_test.go` — walks the **entire** command tree (`collectCommandPaths`) and asserts every command's `--help` prints a `Usage:` section, has a non-empty `Short` description, and every local flag has non-empty usage text. New commands are covered automatically with no per-command test to write.
-- `cmd/app/app_test.go` — structure of the `app` command group and a regression test (`TestAppGroup_PersistentPreRunEHonorsVerbose`) proving that group's own `PersistentPreRunE` (which shadows the root's, per cobra's "closest parent" rule) still applies the global `--verbose`/`--silent` contract.
+- `main_test.go` — `TestExitCode` verifies `exitCode()` preserves a failed external command's exit code from `*executor.CommandError` and falls back to `1` otherwise; `TestMainIntegration` builds the real binary and checks `--help`, `--version`, and invalid-flag behavior.
+- `cmd/root_test.go` — covers the root command's `Use`/`Short`/`Long` fields, `--version` output (including the pinned-dependency block: terraform, helm, k3d, mkcert, infracost, argo-cd chart versions), VCS backfill logic (`backfillFromVCS`), and `--verbose`/`--silent` interaction with `pterm` debug output.
+- `cmd/app/app_test.go` — validates the `app` command group's structure and that its own `PersistentPreRunE` correctly applies `ui.ApplyGlobalOutputFlags` (since cobra only runs the closest parent's hook).
+- `cmd/contract_test.go` — freezes the root command's persistent-flag contract (`--verbose`, `--silent`) and the top-level subcommand list (`cluster`, `app`, `bootstrap`, `prerequisites`, `update`).
+- `cmd/help_matrix_test.go` — sweeps the **entire** command tree (`TestEveryCommand_HelpWorks`, `TestEveryCommand_HasShortAndFlagUsages`) so every current and future command gets `--help` and flag-usage coverage automatically, with no per-command test to write.
 
-### Root-level CLI matrix tests
+### Shared Test Utilities (`tests/testutil/`)
 
-`cli_matrix_test.go` and `main_test.go` at the module root build the actual `openframe` binary (via `go build`) and run it as a subprocess with a spread of argument combinations — version/help output, unknown commands and flags, parse-time flag validation, and command-level guards (e.g. mutually exclusive flags, uninstall confirmation). Everything in this file is deliberately **machine-independent**: no Docker, no k3d, no Helm, no network, no cluster, and no interactive prompts (stdin is closed, forcing the CLI into non-interactive mode). The harness sets a hermetic environment per run (`runMatrix` in `cli_matrix_test.go`):
+Reusable helpers live under `tests/testutil/`, used across the unit test suite:
 
-- isolated `HOME`/`USERPROFILE` (no real `~/.openframe` state leaks in)
-- `KUBECONFIG` pointed at a path that does not exist
-- `OPENFRAME_NO_UPDATE_CHECK=1` to disable the self-update check
-- `OPENFRAME_NO_WSL_FORWARD=1` to keep the binary running natively even on Windows test runners
+- `setup.go` — `InitializeTestMode()` sets `ui.TestMode` to suppress logo output in tests; `NewTestMockExecutor()` wraps `executor.NewMockCommandExecutor()`; `CreateStandardTestFlags()` builds a `cluster.FlagContainer` wired with a mock executor and mock k3d manager, pre-configured with responses for `k3d cluster list` / `k3d cluster get`; `CreateIntegrationTestFlags()` builds the same container with real dependencies, for integration tests.
+- `cluster.go` — `TestCommandStructure` validates a command's `Use`/`Short`/`RunE`/`Long`; `TestCLICommand` executes a command against captured output and asserts substrings are present.
+- `patterns.go` — `TestClusterCommand` runs a standard four-part suite (`Structure`, `Flags`, `CLI`, `Execution`) against any cluster subcommand's factory function, so new cluster commands pick up consistent coverage by calling one helper.
+- `assertions.go` — `AssertCommandOutput` is a fluent assertion builder (`NoError()`, `HasError()`, `StdoutContains()`, `StderrContainsAny()`, etc.) built on `testify/assert`.
+- `flag_contract.go` — `FlagSpec`/`AssertFlag`/`AssertFlags` freeze a flag's name, shorthand, type, and default value so a silent rename or dropped default fails loudly; `AssertSubcommands` checks a command group exposes exactly the expected subcommand set.
+- `command_assertions.go` — security-focused assertions against the **structured** mock command log (`executor.RecordedCommand`, which keeps argv as discrete elements rather than a flattened string): `AssertNoArgContains` (a secret never appears in any argv element — proving credentials travel via env/stdin, not the command line), `AssertNoBashCConcatenation` and `AssertArgIsDiscrete` (guard against shell-string injection via `bash -c`), `AssertNoDeleteOf` (a destructive command never targets a protected resource like `kube-system`), `AssertNoCurlPipeShell` (no `curl | bash` pattern).
 
-`TestCLIMatrix_MachineOutputsOnStdout` specifically guards that script-facing output (`--version`, `completion bash`) lands on stdout, not stderr — breaking that would break any pipeline piping those outputs. `TestCLIMatrix_SilentVersion` guards that `--silent` never leaks the logo banner.
+### Integration Test Helpers (`tests/integration/common/`)
 
-Anything that needs real external tools (actual cluster creation, Helm installs, ArgoCD sync) belongs in the e2e workflow, not in this root-level matrix.
+- `cli_runner.go` — `InitializeCLI()` builds the real `openframe` binary into `build/openframe` (with a cheap "is the binary newer than `main.go`" cache check) and `RunCLI(args...)` executes it, returning a `CLIResult` with `Stdout`, `Stderr`, `ExitCode`, and helpers like `Success()`, `Failed()`, `Output()`, `ErrorMessage()`.
+- `cluster_management.go` — real k3d cluster lifecycle: `CreateTestCluster`, `DeleteTestCluster`, `ClusterExists`, `StopTestCluster`, plus `CleanupAllTestClusters`/`cleanupDockerResources` which sweep leftover k3d-prefixed Docker networks, containers, and registries matching test-ish name patterns (`test`, `integration`, `collision`, `stress`, etc.).
+- `dependencies.go` — a `Dependency` type (`Docker`, `K3d`, `Kubectl`, `Helm`) whose `RequireOrSkip` calls `t.Skip` (never a pass) when the tool is unavailable, logging why — so a skipped integration test is visibly distinct from a passing one. `RequireClusterDependencies`, `RequireK8sDependencies`, and `RequireAllDependencies` group the common combinations.
 
-### Integration tests (`tests/integration/`)
+### The CLI Matrix (`cli_matrix_test.go`)
 
-Integration tests are reserved for scenarios that create real k3d clusters or run real external binaries. Code rule **OPENFRAM-006** (active, severity `error`) requires every file under `tests/integration/**/*_test.go` to carry `//go:build integration` as its first line — this is what keeps `go test ./...` / `make test-unit` from accidentally triggering them.
+This file deserves special mention: it builds the real binary once per test process (`matrixBin`, memoized with `sync.Once`) and runs it through `runMatrix`, which sets up a **hermetic environment** — isolated `$HOME`/`$USERPROFILE` (a fresh `t.TempDir()`), a `$KUBECONFIG` pointing at a nonexistent file, `OPENFRAME_NO_UPDATE_CHECK=1`, and `OPENFRAME_NO_WSL_FORWARD=1` (so the matrix behaves identically on native Windows, without actually forwarding into WSL2). ANSI escape codes are stripped from captured output before assertions.
 
-Shared helpers for this suite live in `tests/integration/common/`:
+`TestCLIMatrix` table-drives dozens of cases across:
 
-- `cli_runner.go` — `InitializeCLI()` builds (and caches) the CLI binary into a `build/` directory under the project root, `RunCLI(args...)` executes it and returns a `CLIResult` (stdout, stderr, exit code, error) with helpers like `Success()`, `Failed()`, `ErrorMessage()`.
-- `cluster_management.go` — `GenerateTestClusterName()`, `CreateTestCluster`/`DeleteTestCluster`/`StopTestCluster` (shelling out to the real `k3d` binary), plus `CleanupAllTestClusters()` and Docker network/container cleanup helpers for clusters whose names match test-ish patterns (`test`, `integration`, `collision`, `stress`, etc.).
-- `dependencies.go` — a `Dependency` type (`Docker`, `K3d`, `Kubectl`, `Helm` are predefined) whose `RequireOrSkip(t, msg)` **skips** (never silently passes) a test when the tool isn't available, logging what to install. `RequireClusterDependencies`/`RequireK8sDependencies`/`RequireAllDependencies` bundle the common combinations.
+- **Happy read-only surface**: `--version`, `--help`, subcommand `--help` listings, shell completion generation (`completion bash|zsh|fish|powershell`), `update rollback` with nothing saved.
+- **Unknown surface**: unknown commands/flags fail with a clear message; removed/legacy flags (`--github-branch`, `--deployment-mode`) must fail loudly rather than being silently ignored.
+- **Flag/argument validation**: non-numeric `--nodes`, non-bool `--prune`, too many positional args to `bootstrap`, invalid cluster names.
+- **Command-level guards that fail fast with no cluster contact**: `app upgrade --ref x --sync` (mutually exclusive), `app uninstall` without `--yes` in non-interactive mode, `app install --context no-such-context` (fails before touching a real cluster).
 
-### Shared test utilities (`tests/testutil/`)
+`TestCLIMatrix_MachineOutputsOnStdout` asserts that script-facing output (`--version`, `completion bash`) lands on stdout, not stderr — piping must work. `TestCLIMatrix_SilentVersion` asserts `--silent` suppresses even the logo banner on a trivial command.
 
-`tests/testutil/` is imported by unit tests across the module (not itself a test package):
+> Anything that needs real external tools (docker, k3d, helm, actual cluster provisioning) deliberately stays **out** of this file and lives in the integration tests / the e2e workflow leg instead — the whole point of the matrix is to be machine-independent by construction.
 
-- `setup.go` — `InitializeTestMode()` sets `ui.TestMode = true` to suppress logo/banner output during tests; `CreateStandardTestFlags()` builds a `cluster.FlagContainer` wired to a `MockCommandExecutor` with canned responses for common `k3d` commands (e.g. `k3d cluster list` → empty JSON array) and a mock k3d manager; `CreateIntegrationTestFlags()` builds a flag container with no mock injection, for real dependencies.
-- `cluster.go` — `TestCommandStructure`, `TestCLICommand` (executes a cobra command, captures output, asserts `contains` substrings), `TestFlags()`/`IntegrationFlags()`.
-- `patterns.go` — `TestClusterCommand(t, name, cmdFunc, setupFunc, teardownFunc)` runs a standard four-part suite (`Structure`, `Flags`, `CLI`, `Execution`) against a cluster subcommand, so adding a new cluster command means wiring it into this pattern rather than writing four bespoke tests.
-- `flag_contract.go` — `FlagSpec` + `AssertFlag`/`AssertFlags` freeze a flag's name, shorthand, type, and default value so a silent rename or dropped shorthand fails loudly; `AssertSubcommands` verifies a parent command exposes exactly the named subcommands.
-- `assertions.go` — a fluent `AssertCommandOutput` builder (`NoError()`, `HasError()`, `StdoutContains()`, `StderrContainsAny()`, `OutputContains()`, etc.) plus `AssertCommandSuccess`/`AssertCommandFailure` convenience wrappers.
-- `command_assertions.go` — security-focused assertions over a `*executor.MockCommandExecutor`'s **structured** command log (`executor.RecordedCommand`, which keeps argv as discrete elements rather than one flattened string): `AssertNoArgContains` (a secret never appears in any argv element), `AssertNoBashCConcatenation` and `AssertNoCurlPipeShell` (regression guards against building shell strings instead of passing discrete arguments), `AssertArgIsDiscrete`, `AssertNoDeleteOf` (a destructive command never targets a protected resource like `kube-system`).
+## Running Tests
 
-### The mock command executor
+All commands below are run from the repository root, where `go.mod` lives.
 
-`internal/shared/executor/mock.go` provides `MockCommandExecutor`, the seam that lets command and service tests run without any real `docker`/`k3d`/`helm`/`terraform`/`gcloud`/`aws` process. It records every invocation both as a flattened string (`GetExecutedCommands()`, `WasCommandExecuted(pattern)`) and as a structured `RecordedCommand{Name, Args, Env, Stdin}` (`Commands()`), is safe under `go test -race` (all state behind a `sync.Mutex`), and supports `SetResponse(pattern, result)` / `SetShouldFail(fail, message)` to script specific command outcomes.
+### Unit Tests
 
-```mermaid
-flowchart TB
-    subgraph tests["Test layers"]
-        unit["Unit tests<br/>(cmd/**, internal/**)"]
-        matrix["CLI matrix tests<br/>(root-level *_test.go)"]
-        integ["Integration tests<br/>(tests/integration/**)"]
-    end
-    subgraph helpers["Shared helpers"]
-        testutil["tests/testutil"]
-        mock["internal/shared/executor<br/>MockCommandExecutor"]
-        common["tests/integration/common"]
-    end
-    unit --> testutil
-    unit --> mock
-    matrix --> built["go build ./... then exec the binary"]
-    integ --> common
-    integ --> real["real k3d / docker / kubectl / helm"]
-```
-
-## Running tests
-
-All commands below are run from the module root (where `go.mod` lives).
-
-### Unit tests only
+Run the full unit-test suite with the standard Go tool:
 
 ```bash
-make test-unit
+go test ./...
 ```
 
-This is the gate the release workflow runs before any tag is cut (the release's "Gate: unit tests" step). It targets the root package plus `cmd`, `internal`, and `tests/testutil` while explicitly **excluding** `./tests/integration/...` — that exclusion, together with the `integration` build tag (OPENFRAM-006), is what keeps `go test ./...` from ever creating a real k3d cluster.
-
-Without the Makefile target, the equivalent plain `go test` invocation covers the same packages:
+Scope to a single package while iterating:
 
 ```bash
-go test ./... -short
+go test ./cmd/...
+go test ./internal/shared/executor/...
+go test -run TestExitCode ./...
 ```
 
-(The root-level `cli_matrix_test.go` and `main_test.go` are part of this run — they build the binary themselves via `go build`/`exec.Command("go", "build", ...)` and need no extra setup, no Docker, and no network.)
-
-### Integration tests
+Verbose output, showing each subtest name (useful for the table-driven matrix and the help-matrix sweep):
 
 ```bash
-make test-integration
+go test -v ./...
 ```
 
-This adds `-tags integration` so the files under `tests/integration/` compile and run. These tests expect Docker to be running and `k3d` (plus `kubectl`/`helm` for some suites) to be installed — `tests/integration/common/dependencies.go`'s `RequireOrSkip` will **skip** (not fail) any test whose dependency is missing, logging what's absent. Run this leg only when you have Docker and k3d available locally; it provisions and tears down real clusters.
+### Race Detection
 
-### Running a single test or package
-
-Standard `go test` filtering works throughout:
+The mock executor (`internal/shared/executor/mock.go`) guards all shared state with a `sync.Mutex` specifically so it is safe under the race detector — run it when touching anything concurrent:
 
 ```bash
-go test ./cmd/... -run TestRootContract_PersistentFlags -v
-go test ./internal/shared/executor/... -v
-go test ./tests/testutil/... -v
+go test -race ./...
 ```
 
-For a single integration test, remember the build tag:
+### Building the Real Binary for Matrix/Integration Tests
+
+Several test files (`cli_matrix_test.go`, `main_test.go`, `tests/integration/common/cli_runner.go`) build the actual `openframe` binary via `go build` before invoking it as a subprocess. This happens automatically inside the test run (`matrixBin`, `InitializeCLI`) — no separate manual build step is required to run `go test ./...`.
+
+### Integration Tests
+
+Integration tests that touch a real k3d cluster require Docker, k3d, kubectl, and helm to be installed and running. The helpers in `tests/integration/common/dependencies.go` detect their absence and **skip** (not fail) the test, logging an explanation such as:
+
+```text
+SKIPPING (not run): Docker not running — Start Docker daemon to run actual cluster tests.
+```
+
+To exercise the integration path locally, ensure Docker is running and k3d/kubectl/helm are on `$PATH`, then run the test packages as usual with `go test`. Expect these tests to take noticeably longer than the unit suite, since they provision and tear down real k3d clusters (`CreateTestCluster`, `DeleteTestCluster`) and sweep Docker resources (`CleanupAllTestClusters`).
+
+### Lint and the Release Gate
+
+The release workflow (`.github/workflows/release.yml`) runs `golangci-lint` and a `make test-unit` gate (covering the root package, `cmd`, `internal`, and `tests/testutil`) before any tag is cut — a failing lint or unit-test gate blocks a release outright. Run equivalent checks locally before opening a pull request:
 
 ```bash
-go test -tags integration ./tests/integration/... -run TestSomeIntegrationScenario -v
+go vet ./...
+go test ./...
 ```
 
-### Race detector
+## Writing New Tests
 
-Several shared pieces (`MockCommandExecutor`) are explicitly built to be race-safe. Run with `-race` when touching concurrency-sensitive code:
+### Adding a Unit Test for a Command
 
-```bash
-go test ./... -race
+Follow the pattern in `cmd/app/app_test.go` and `cmd/root_test.go`:
+
+1. Call `testutil.InitializeTestMode()` (typically in an `init()` or `TestMain`) so `ui.TestMode` suppresses logo/banner output during assertions.
+2. Obtain the command under test via its `GetXxxCmd()` factory — per the active review rule `OPENFRAM-003`, every Cobra command group must be returned by a factory function (`GetAppCmd()`, `GetRootCmd()`, etc.), never constructed inline, which is exactly what makes commands easy to pull into a test in isolation.
+3. Assert structural properties with `testutil.TestCommandStructure` or by hand (`cmd.Use`, `cmd.Short`, `cmd.Long`, `cmd.RunE`).
+4. For an executing scenario, use `testutil.TestCLICommand(t, cmd, args, expectErr, wantSubstrings...)`, which captures combined output via `cmd.SetOut`/`cmd.SetErr` and checks it against an error expectation and substring list.
+
+Example shape (mirroring `cmd/app/app_test.go`):
+
+```go
+package app
+
+import (
+	"testing"
+
+	"github.com/flamingo-stack/openframe-cli/tests/testutil"
+	"github.com/stretchr/testify/assert"
+)
+
+func init() {
+	testutil.InitializeTestMode()
+}
+
+func TestChartRootCommand(t *testing.T) {
+	cmd := GetAppCmd()
+	assert.Equal(t, "app", cmd.Name())
+	assert.NotEmpty(t, cmd.Short)
+	assert.NotEmpty(t, cmd.Long)
+}
 ```
 
-### Lint gate
+### Testing Cluster Subcommands
 
-The release pipeline also runs `golangci-lint` before any unit-test gate. Keep code lint-clean alongside green tests; a release will not proceed past a failing lint or test gate (see the "Gate: lint" and "Gate: unit tests" steps the release workflow runs on every dispatch).
+For a cluster subcommand, prefer `testutil.TestClusterCommand`, which runs a full `Structure`/`Flags`/`CLI`/`Execution` suite from a single call — supply the command name, its factory function, and optional setup/teardown callbacks. This is the pattern to copy for any new `cmd/cluster/*.go` subcommand so it inherits the same baseline coverage other cluster commands already get.
 
-## Writing new tests
+Use `testutil.CreateStandardTestFlags()` to get a `cluster.FlagContainer` pre-wired with a `MockCommandExecutor` (already configured to answer `k3d cluster list` with an empty JSON array and `k3d cluster get` with a "not found" failure) — this keeps unit tests for cluster logic from ever shelling out to real `k3d`.
 
-### Prefer the shared helpers over ad hoc assertions
+### Freezing a Flag or Subcommand Contract
 
-- Use `testutil.CreateStandardTestFlags()` (from `tests/testutil/setup.go`) to get a `cluster.FlagContainer` with a `MockCommandExecutor` already wired and pre-seeded with sane `k3d` responses, instead of constructing executor mocks by hand in every test.
-- Use `testutil.TestClusterCommand(t, name, cmdFunc, setupFunc, teardownFunc)` for a new cluster subcommand to automatically get structure, flag, CLI-arg, and execution checks, rather than writing four separate test functions.
-- Use `testutil.AssertFlags(t, cmd, []testutil.FlagSpec{...})` whenever a command's flags should be frozen as a contract — this is what prevents a flag rename or dropped default from slipping through unnoticed (see `cmd/contract_test.go` for the pattern against the root command).
-- For anything touching command construction (argv, env, stdin) — especially code that shells out to `docker`/`k3d`/`helm`/`terraform`/`gcloud`/`aws` — assert against the **structured** log (`executor.RecordedCommand` via `MockCommandExecutor.Commands()`), using `testutil.AssertNoArgContains`, `AssertNoBashCConcatenation`, `AssertNoCurlPipeShell`, `AssertArgIsDiscrete`, or `AssertNoDeleteOf` as appropriate. These exist specifically because a flattened command string cannot distinguish "passed as one literal argument" from "concatenated into a shell string," and that distinction is where injection bugs live.
+When a command's flags or subcommand list are part of its public, user-facing surface, lock them down with `tests/testutil/flag_contract.go`:
 
-### New commands get help-matrix coverage for free
+```go
+testutil.AssertFlags(t, cmd, []testutil.FlagSpec{
+	{Name: "verbose", Shorthand: "v", Type: "bool", Default: "false"},
+})
+testutil.AssertSubcommands(t, parentCmd, "create", "delete", "list", "status", "use", "cleanup")
+```
 
-Because `cmd/help_matrix_test.go` walks the live command tree (`collectCommandPaths` against `GetRootCmd`), any new `cobra.Command` you add is automatically checked for: a working `--help` that prints `Usage:`, a non-empty `Short` description, and non-empty usage text on every locally declared flag. There is nothing extra to wire up for this coverage — just make sure the command has a `Short` description and real flag `Usage` strings when you write it.
+`cmd/contract_test.go` and `cmd/help_matrix_test.go` already do this for the root command and for every command in the tree — extend `cmd/contract_test.go`-style tests rather than writing a parallel contract check elsewhere.
 
-### Respect the pterm/ui output rule in testable code
+### Testing Command Execution Without Real Tools
 
-Code rule **OPENFRAM-007** (active, severity `warn`, applies to `internal/**/*.go` and `cmd/**/*.go`) requires all user-facing terminal output to go through `pterm` printers or the `internal/shared/ui` package rather than raw `fmt.Print*` to stdout. This matters for testing because `ui.TestMode = true` (set via `testutil.InitializeTestMode()` or in a package's own `init()`, as in `cmd/root_test.go` and `cmd/app/app_test.go`) and pterm's writer redirection rely on that discipline to suppress logo/banner noise and capture output deterministically in tests. Code that writes straight to stdout bypasses both `--silent`/`--plain` and this test capture — write new user-facing output through `pterm.Info`/`pterm.Success`/`pterm.Warning` or the `ui` helpers so it stays testable the same way.
+Every shelled-out command (Docker, k3d, Helm, Terraform, gcloud, AWS CLI) goes through the `executor.CommandExecutor` abstraction specifically so it is mockable. When writing a test that needs to assert *how* a command is built (not just what it returns), use `internal/shared/executor.MockCommandExecutor` and the structured assertions in `tests/testutil/command_assertions.go`:
 
-### Keep unit tests hermetic
+```go
+mock := executor.NewMockCommandExecutor()
+mock.SetResponse("helm upgrade", &executor.CommandResult{ExitCode: 0, Stdout: "ok"})
 
-Follow the pattern in `cli_matrix_test.go`'s `runMatrix`: isolate `HOME`, point `KUBECONFIG` at a nonexistent path, and set `OPENFRAME_NO_UPDATE_CHECK=1` / `OPENFRAME_NO_WSL_FORWARD=1` for any new root-level matrix case so it can't pick up a developer's real `~/.openframe` state, real kube context, or trigger a real self-update check or WSL re-exec.
+// ... exercise the code under test with mock wired in ...
 
-### New integration scenarios
+cmds := mock.Commands() // structured log: Name, Args ([]string), Env, Stdin
+testutil.AssertNoArgContains(t, cmds, secretToken)
+testutil.AssertArgIsDiscrete(t, cmds, "--context")
+```
 
-Place new end-to-end scenarios under `tests/integration/`, start the file with `//go:build integration` (OPENFRAM-006), and build on `tests/integration/common`:
+Prefer `mock.Commands()` (the structured `[]executor.RecordedCommand` log) over the flattened `mock.GetExecutedCommands()` whenever a test needs to prove something about individual argv elements — the flattened string cannot distinguish a literal argument from shell metacharacters injected into a concatenated string, which is exactly the class of bug `AssertNoBashCConcatenation` and `AssertNoCurlPipeShell` guard against.
 
-- `common.InitializeCLI()` once per suite to build the real binary, `common.RunCLI(args...)` to invoke it and get a `*CLIResult`.
-- `common.RequireClusterDependencies(t)` / `RequireK8sDependencies(t)` / `RequireAllDependencies(t)` at the top of any test needing Docker/k3d/kubectl/helm, so the test **skips** cleanly in an environment without them instead of failing.
-- `common.GenerateTestClusterName()` for a unique, collision-resistant cluster name, and `common.CleanupTestCluster(name)` / `common.CleanupAllTestClusters()` in a `defer` or test cleanup to avoid leaking k3d clusters, Docker networks, and containers between runs.
+### Conventions to Follow
 
-### Mocking external tools
+A few conventions are visible across the existing suite and should carry into new tests:
 
-When a new package shells out to an external tool, accept a `executor.CommandExecutor` interface (as the existing cluster/chart/prerequisite packages do) so tests can inject `executor.NewMockCommandExecutor()` (or `testutil.NewTestMockExecutor()`) and script responses with `SetResponse`/`SetDefaultResult`/`SetShouldFail`, rather than requiring the real binary to be present.
+- **Skip, don't silently pass, when a real dependency is missing.** Follow `tests/integration/common/dependencies.go`'s pattern: call `t.Skip` with a clear message, and log why via `t.Logf`, rather than asserting nothing and returning green.
+- **Keep unit tests hermetic.** `cli_matrix_test.go` isolates `$HOME`, `$KUBECONFIG`, and disables update checks and WSL forwarding via environment variables for every invocation — new subprocess-based tests should do the same rather than touching the developer's real home directory or kube context.
+- **New commands get help-matrix coverage for free.** Because `cmd/help_matrix_test.go` walks the whole command tree via `GetRootCmd(...).Commands()` recursively, a newly added command with a non-empty `Short` and flag usage strings is automatically covered by `TestEveryCommand_HelpWorks` and `TestEveryCommand_HasShortAndFlagUsages` — no new test file is needed just for help text, but the command **must** set those fields or the sweep will fail.
+- **Destructive commands need an explicit positional-argument guard.** Per the active review rule `OPENFRAM-009-8`, any command that targets a cluster via a flag (e.g. `--context`) must reject stray positional arguments with a `noPositionalArgs`-style validator (see `cmd/app/app.go`) naming the correct flag — write a test asserting the rejection, not just the happy path, for any new command following this pattern.
+- **Preserve exit codes.** Per `OPENFRAM-005`, a failing external command must surface its real exit code through `*executor.CommandError`, not collapse to a generic `1`. `main_test.go`'s `TestExitCode` is the reference test for this behavior — extend it, or mirror its pattern, for any new error path that wraps a `CommandError`.
 
-## Coverage requirements
+## Coverage Requirements
 
-The material available for this repository does not define a numeric coverage threshold or a coverage-reporting command (no `go test -cover` invocation, badge, or CI coverage gate appears in the inlined workflow or Makefile targets referenced here). What **is** enforced mechanically:
+There is no `go test -cover` threshold or coverage-enforcing CI step named in the available workflow material — `.github/workflows/release.yml` gates a release on `golangci-lint` passing and on `make test-unit` (root package, `cmd`, `internal`, `tests/testutil`) succeeding, not on a numeric coverage percentage.
 
-- **OPENFRAM-006** (error severity): every file under `tests/integration/**/*_test.go` must declare `//go:build integration`, keeping integration tests out of the default `go test ./...` / `make test-unit` run.
-- **OPENFRAM-007** (warn severity): user-facing output in `internal/**/*.go` and `cmd/**/*.go` must go through `pterm` or `internal/shared/ui`, which keeps that code capturable and assertable in tests (`ui.TestMode`, pterm writer redirection).
-- The release workflow's **"Gate: unit tests"** step (`make test-unit`) and **"Gate: lint"** step (`golangci-lint`) must both pass before any release is tagged — these are the closest thing to an enforced quality bar in the material shown, and they gate release, not every pull request merge.
-- `cmd/help_matrix_test.go` functions as a structural coverage floor for the command tree: it asserts there are at least 15 commands discovered (`len(paths) < 15` fails the test) and that every one of them has a working `--help`, a `Short` description, and documented flags — so the command surface cannot silently grow undocumented or broken.
+In practice, coverage is enforced structurally rather than by a percentage gate:
 
-If your environment configuration or CI setup defines an additional coverage percentage gate beyond what's shown here, follow that configuration; it is not present in the material reviewed for this document.
+- **`cmd/help_matrix_test.go`** guarantees every command and every locally-declared flag in the entire tree has `--help` support and a non-empty usage string — this is a coverage floor that grows automatically as commands are added, and fails the build (`t.Fatalf`) if the tree shrinks below 15 commands, catching an accidental command-tree regression.
+- **`cmd/contract_test.go`** and the `tests/testutil/flag_contract.go` helpers freeze the exact flag and subcommand surface for the root command and for cluster commands — any unintentional drift (a renamed flag, a changed default, a removed subcommand) is caught even without a line-coverage number attached.
+- **`cli_matrix_test.go`** is the closest thing to an end-to-end coverage net for argument parsing and fail-fast guards, and is designed to run on every change with zero external dependencies, so it is cheap to keep comprehensive.
+
+When adding new user-facing surface (a new command, a new flag, a new guard), the expectation set by the existing suite is: add it to the relevant `*_test.go` beside the code, let the help matrix pick up its help text automatically, and if it is destructive or security-sensitive (shelling out, handling secrets, deleting resources), add a corresponding `tests/testutil/command_assertions.go`-style check against the mock executor's structured command log rather than relying on manual review alone.
+
+For the deployment-side architecture this CLI provisions and the services it talks to (ArgoCD, Helm, Kubernetes), see `../architecture/README.md`. For environment and local setup needed before running the integration tests described above, see `../setup/environment.md` and `../setup/local-development.md`. For the repository's security-relevant review rules referenced above (argument handling, exit codes, error wrapping), see `../security/README.md`.

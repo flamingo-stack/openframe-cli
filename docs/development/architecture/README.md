@@ -1,18 +1,25 @@
+
 # Architecture Overview
 
-OpenFrame CLI (`openframe`) is the Go-based command-line tool that provisions Kubernetes clusters and deploys the [OpenFrame](https://openframe.ai) platform by [Flamingo](https://flamingo.run) onto them. It provisions clusters locally via k3d or in the cloud via GKE/EKS through Terraform, then installs the platform using ArgoCD's app-of-apps pattern. The CLI also manages prerequisites, status monitoring, upgrades, teardown, and its own self-update, offering both interactive wizards and non-interactive flags for CI/automation.
+OpenFrame CLI (`openframe`) is the Go-based command-line tool that provisions Kubernetes clusters and deploys the [OpenFrame](https://openframe.ai) platform by [Flamingo](https://flamingo.run) onto them. It is a standalone, user-facing binary distributed via GitHub Releases and `go install` — not a library imported by other repositories. Per the organization's dependency graph it publishes exactly one Go module artifact, `github.com/flamingo-stack/openframe-cli`, with no recorded upstream dependencies and no recorded downstream consumers.
 
-The application code the CLI deploys lives in a separate, externally-maintained repository, [flamingo-stack/openframe-oss-tenant](https://github.com/flamingo-stack/openframe-oss-tenant) ("OpenFrame Main code Repository"). This CLI repository clones that repository's app-of-apps Helm chart at install/upgrade time and never embeds its source — treat it as an external dependency, not a local subdirectory.
+> **Note:** Index coverage for the dependency graph is partial — an empty consumer list reflects what is currently indexed, not a guarantee that nothing anywhere depends on this module.
 
-> According to the organization's code graph, `openframe-cli` publishes a single Go module artifact — `github.com/flamingo-stack/openframe-cli` — and has **no recorded upstream dependencies on, nor downstream consumers from, any other repository the organization manages**. Index coverage for this fact is `full`, meaning the absence is confirmed rather than a gap in visibility. This is a standalone, user-facing CLI binary distributed via GitHub Releases and `go install`, not a library consumed by other services.
+The platform's application code (Helm charts, services, the app-of-apps manifests) lives in a separate repository, [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant), which this CLI clones at install/upgrade time and deploys onto the clusters it provisions. That repository is maintained independently; this document only covers how the CLI itself is structured.
 
 ## High-Level Architecture
 
-The CLI is organized around three core abstractions — **cluster** (provisioning), **app** (platform deployment via ArgoCD), and **prerequisites** (tool verification/installation) — plus shared infrastructure for UI, command execution, verified downloads, and self-update.
+The CLI is organized around three core abstractions:
+
+- **cluster** — provisioning a Kubernetes cluster (local via k3d, or cloud via GKE/EKS through Terraform)
+- **app** — deploying and managing the OpenFrame platform on an existing cluster via ArgoCD's app-of-apps pattern
+- **prerequisites** — OS-aware checking/installation of the tools each flow needs (Docker, k3d, helm, terraform, gcloud, AWS CLI, mkcert)
+
+These sit on shared infrastructure for terminal UI, command execution, verified binary downloads, and self-update.
 
 ```mermaid
 graph TB
-    subgraph "CLI Layer (cmd/)"
+    subgraph CliLayer["CLI Layer (cmd/)"]
         Bootstrap[bootstrap]
         Cluster[cluster]
         App[app]
@@ -20,7 +27,7 @@ graph TB
         Update[update]
     end
 
-    subgraph "Domain Services (internal/)"
+    subgraph Domain["Domain Services (internal/)"]
         ClusterSvc["cluster.ClusterService"]
         ChartSvc["chart.services.ChartService"]
         AppStatus["app/status.Service"]
@@ -28,7 +35,7 @@ graph TB
         SelfUpdate["selfupdate.Updater"]
     end
 
-    subgraph "Providers"
+    subgraph Providers["Providers"]
         K3d["k3d provider"]
         EKS["EKS provider (terraform)"]
         GKE["GKE provider (terraform)"]
@@ -36,7 +43,7 @@ graph TB
         Helm["Helm provider"]
     end
 
-    subgraph "External Systems"
+    subgraph External["External Systems"]
         Docker[("Docker")]
         K8sAPI[("Kubernetes API")]
         CloudAPI[("GCP / AWS APIs")]
@@ -65,38 +72,39 @@ graph TB
     SelfUpdate --> GitHub
 ```
 
-> **Windows note:** on Windows, the native build re-executes itself inside WSL2 (`internal/shared/wsllauncher`) before any cluster command runs. The local cluster path (Docker + k3d) and the native Kubernetes client (`client-go`) must share a network namespace that a native Windows process cannot reach reliably, so cluster operations are forwarded into a Linux environment.
-
-A full-ecosystem view (this repository's published artifact and its organization-wide relationships) is available at `../../reference/architecture/ecosystem.md`; more granular, standalone Mermaid source files for the diagrams on this page live under `../../diagrams/architecture/README.md`.
+A second notable design element sits outside this diagram: on Windows, the native binary re-executes itself inside WSL2 (`internal/shared/wsllauncher/`) before any cluster command runs, because the local cluster (Docker + k3d) and the Kubernetes client need to share a network namespace that a native Windows process cannot reach reliably.
 
 ## Core Components
 
 | Component | Path | Responsibility |
 |---|---|---|
-| CLI entrypoint | `main.go`, `cmd/root.go` | Cobra root command, version metadata, global error/exit-code handling |
-| Bootstrap | `cmd/bootstrap/`, `internal/bootstrap/` | One-shot "create cluster + install platform" flow with staged progress tracking |
+| CLI entrypoint | `main.go`, `cmd/root.go` | Builds the root cobra command, resolves build-time version metadata, preserves a failed external command's exit code for automation |
+| Bootstrap | `cmd/bootstrap/`, `internal/bootstrap/` | Chains cluster creation and platform install into one staged flow (`openframe bootstrap`) |
 | Cluster commands | `cmd/cluster/` | `create`, `delete`, `list`, `status`, `use`, `cleanup` subcommands |
-| Cluster service | `internal/cluster/` | Cluster lifecycle orchestration, provider selection, registry of managed clusters |
-| Cluster providers | `internal/cluster/providers/{k3d,eks,gke,terraform}` | Backend-specific cluster create/delete/status, unified behind the `provider.Provider` interface |
-| Cluster discovery | `internal/cluster/discovery/` | Read-only discovery of external GKE/EKS clusters and gcloud/AWS auth flows |
-| App commands | `cmd/app/` | `install`, `upgrade`, `status`, `access`, `uninstall` for the OpenFrame platform |
-| Chart services | `internal/chart/` | ArgoCD + app-of-apps installation via Helm, git-based chart repo cloning, prerequisites |
-| App status | `internal/app/status/`, `internal/app/status/tui/` | Aggregated platform health/sync report; k9s-style interactive TUI |
-| App uninstall | `internal/app/uninstall/` | Ordered teardown of ArgoCD Applications, Helm releases, namespace |
-| Prerequisites | `cmd/prerequisites/`, `internal/prerequisites/`, `internal/cluster/prerequisites/` | OS-aware tool detection/auto-install framework (Docker, k3d, helm, terraform, gcloud, aws) |
-| Kubernetes access | `internal/k8s/` | Kubeconfig context handling, health/resource checks — read-only inspection of an existing cluster |
-| Verified downloads | `internal/shared/download/` | SHA256-pinned, checksum-verified binary downloads (k3d, helm, mkcert, terraform, infracost) |
-| Self-update | `internal/shared/selfupdate/`, `cmd/update/` | GitHub release check, cosign/Sigstore signature verification, in-place binary replacement, rollback |
-| Command executor | `internal/shared/executor/` | Testable abstraction over external command execution (shell-out to docker/k3d/helm/terraform/gcloud/aws) |
-| Shared UI | `internal/shared/ui/` | pterm/huh/bubbletea-based prompts, spinners, themed status printers, GitHub Actions annotations |
-| Error handling | `internal/shared/errors/` | Structured error types, friendly hints, retry policy for transient failures |
-| WSL launcher | `internal/shared/wsllauncher/` | Forwards the native Windows binary into WSL2 and auto-installs the Linux binary there |
+| Cluster domain | `internal/cluster/` | `ClusterService`, cluster models, discovery (GKE/EKS), provider factory (`internal/cluster/provider/factory.go`) |
+| Cluster providers | `internal/cluster/providers/k3d`, `internal/cluster/providers/eks`, `internal/cluster/providers/gke`, `internal/cluster/providers/terraform` | Backend-specific cluster lifecycle behind a unified `Provider` interface |
+| App commands | `cmd/app/` | `install`, `upgrade`, `status`, `access`, `uninstall` — deploy and manage the platform on an existing cluster |
+| Chart services | `internal/chart/` | ArgoCD install, app-of-apps install via `helm-git`, Helm/ArgoCD providers, preflight validation |
+| App status | `internal/app/status/`, `internal/app/status/tui/` | Aggregates cluster health and ArgoCD application sync/health; a k9s-style interactive TUI |
+| App uninstall | `internal/app/uninstall/` | Ordered teardown: delete ArgoCD Applications, uninstall Helm releases, clear finalizers |
+| Prerequisites | `cmd/prerequisites/`, `internal/prerequisites/`, `internal/cluster/prerequisites/`, `internal/chart/prerequisites/` | OS-aware framework to check/install Docker, k3d, helm, terraform, gcloud, AWS CLI, mkcert |
+| k8s access | `internal/k8s/` | Read-only cluster inspection: contexts, health, resource sufficiency, `rest.Config` resolution |
+| Shared download | `internal/shared/download/` | Checksum-verified, pinned-version binary downloads (k3d, helm, mkcert, terraform, infracost) |
+| Self-update | `internal/shared/selfupdate/` | GitHub release checks, cosign/Sigstore signature verification, rollback |
+| Shared UI | `internal/shared/ui/` | pterm/huh-based prompts, spinners, glyphs, silent/plain modes, GitHub Actions annotations |
+| Shared errors | `internal/shared/errors/` | Structured error handling, retry policy, friendly hints |
+| Executor | `internal/shared/executor/` | `CommandExecutor` abstraction (real + mock) used by every shelled-out command |
+| WSL launcher | `internal/shared/wsllauncher/` | Forwards the native Windows binary into WSL2, auto-installing a verified Linux binary |
+| Platform hints | `internal/platform/` | Per-OS install guidance and Windows/WSL error messaging |
+| Update command | `cmd/update/` | `update`, `update check`, `update rollback` — self-update subcommands |
 
-### Component Relationships
+## Component Relationships
+
+The diagram below traces how the command layer wires into the domain services and shared infrastructure.
 
 ```mermaid
-flowchart TB
-    subgraph CmdLayer["cmd/ (Cobra commands)"]
+flowchart LR
+    subgraph cmd["cmd/"]
         CmdRoot[root.go]
         CmdBootstrap[bootstrap]
         CmdCluster[cluster]
@@ -105,141 +113,152 @@ flowchart TB
         CmdUpdate[update]
     end
 
-    subgraph Domain["internal/ domain packages"]
-        BootstrapSvc["bootstrap.Service"]
-        ClusterPkg["cluster.ClusterService"]
-        ChartPkg["chart.services.ChartService"]
-        AppStatusPkg["app/status.Service"]
-        AppUninstallPkg["app/uninstall.Service"]
-        PrereqPkg["prerequisites.Runner"]
-        K8sPkg["k8s.Accessor"]
+    subgraph internalCluster["internal/cluster"]
+        ClusterService[ClusterService]
+        ClusterProvider[provider.New]
+        ClusterDiscovery[discovery]
     end
 
-    subgraph Infra["internal/shared/ infrastructure"]
-        ExecutorPkg["executor.CommandExecutor"]
-        DownloadPkg["download.Downloader"]
-        SelfUpdatePkg["selfupdate.Updater"]
-        UIPkg[ui]
-        ErrorsPkg[errors]
+    subgraph internalChart["internal/chart"]
+        ChartService[ChartService]
+        ArgoCDProvider[argocd.Manager]
+        HelmProvider[helm.HelmManager]
+        GitRepo[git.Repository]
     end
 
-    CmdRoot --> CmdBootstrap
-    CmdRoot --> CmdCluster
-    CmdRoot --> CmdApp
-    CmdRoot --> CmdPrereq
-    CmdRoot --> CmdUpdate
+    subgraph internalApp["internal/app"]
+        AppStatusSvc[status.Service]
+        AppUninstall[uninstall.Service]
+    end
 
-    CmdBootstrap --> BootstrapSvc
-    BootstrapSvc --> ClusterPkg
-    BootstrapSvc --> ChartPkg
+    subgraph internalShared["internal/shared"]
+        Executor[executor.CommandExecutor]
+        Errors[errors.ErrorHandler]
+        UIShared[ui]
+        SelfUpdate[selfupdate.Updater]
+        Download[download.Downloader]
+    end
 
-    CmdCluster --> ClusterPkg
-    ClusterPkg --> PrereqPkg
+    subgraph internalK8s["internal/k8s"]
+        K8sAccessor[Accessor]
+        K8sContexts[contexts/restconfig]
+    end
 
-    CmdApp --> ChartPkg
-    CmdApp --> AppStatusPkg
-    CmdApp --> AppUninstallPkg
-    ChartPkg --> K8sPkg
-    AppStatusPkg --> K8sPkg
+    CmdBootstrap --> ClusterService
+    CmdBootstrap --> ChartService
+    CmdCluster --> ClusterService
+    CmdApp --> ChartService
+    CmdApp --> AppStatusSvc
+    CmdApp --> AppUninstall
+    CmdPrereq --> internalCluster
+    CmdUpdate --> SelfUpdate
 
-    CmdPrereq --> PrereqPkg
-    PrereqPkg --> DownloadPkg
+    ClusterService --> ClusterProvider
+    ClusterService --> ClusterDiscovery
+    ClusterService --> Executor
 
-    CmdUpdate --> SelfUpdatePkg
-    SelfUpdatePkg --> DownloadPkg
+    ChartService --> ArgoCDProvider
+    ChartService --> HelmProvider
+    ChartService --> GitRepo
+    ChartService --> K8sContexts
 
-    ClusterPkg --> ExecutorPkg
-    ChartPkg --> ExecutorPkg
-    PrereqPkg --> ExecutorPkg
+    AppStatusSvc --> ArgoCDProvider
+    AppStatusSvc --> K8sAccessor
+    AppUninstall --> ArgoCDProvider
+    AppUninstall --> HelmProvider
 
-    ClusterPkg --> UIPkg
-    ChartPkg --> UIPkg
-    CmdRoot --> ErrorsPkg
+    ArgoCDProvider --> K8sContexts
+    HelmProvider --> K8sContexts
+    ClusterProvider --> Executor
+
+    CmdRoot --> Errors
+    CmdRoot --> UIShared
+    SelfUpdate --> Download
 ```
 
-The command layer (`cmd/`) never touches external tools directly. Every Cobra command delegates to a domain service in `internal/` (`cluster.ClusterService`, `chart.services.ChartService`, `app/status.Service`, `app/uninstall.Service`, `prerequisites.Runner`), and those services share the same `internal/shared/executor.CommandExecutor` abstraction to shell out to Docker, k3d, Helm, Terraform, gcloud, and the AWS CLI. This indirection is what lets the test suite under `tests/` substitute `internal/shared/executor/mock.go` for the real executor.
+A design point visible in `cmd/app/install.go` is that the app subsystem never creates clusters itself — `buildInstallRequest` injects a `cluster.ClusterService` from the command layer (the composition root) into the `InstallationRequest`, keeping the app subsystem isolated from cluster-creation code while still letting an interactive `app install` prompt for a cluster.
 
 ## Data Flow
 
-The sequence below traces `openframe bootstrap`, the CLI's primary end-to-end flow: it chains cluster creation and platform installation into one command, driven by `internal/bootstrap/service.go`.
+The sequence below shows the end-to-end path of `openframe bootstrap`, the most representative flow because it combines cluster provisioning and platform installation in one command.
 
 ```mermaid
 sequenceDiagram
     participant User
     participant CLI as cmd/bootstrap
-    participant BS as bootstrap.Service
-    participant CS as cluster.ClusterService
-    participant Provider as k3d provider
-    participant Chart as chart.services.ChartService
-    participant Argo as ArgoCD provider
+    participant BootSvc as bootstrap.Service
+    participant ClusterSvc as cluster.ClusterService
+    participant K3d as k3d provider
+    participant ChartSvc as chart.services.ChartService
+    participant ArgoCD as argocd.Manager
+    participant Git as git.Repository
     participant K8s as Kubernetes API
 
     User->>CLI: openframe bootstrap my-cluster
-    CLI->>BS: Execute(cmd, args)
-    BS->>Chart: ValidateHelmValuesFile()
-    Chart-->>BS: ok
-    BS->>CS: CreateCluster(ctx, config)
-    CS->>Provider: CreateCluster(ctx, config)
-    Provider->>K8s: provision k3d nodes
-    K8s-->>Provider: rest.Config
-    Provider-->>CS: rest.Config
-    CS-->>BS: rest.Config
-    BS->>Chart: InstallChartsWithConfigContext(ctx, req)
-    Chart->>Argo: Install ArgoCD (Helm)
-    Argo->>K8s: apply ArgoCD manifests
-    Chart->>Argo: Install app-of-apps (git clone + Helm)
-    Argo->>K8s: apply Applications
-    Chart->>Argo: WaitForApplications(ctx, config)
-    Argo->>K8s: poll sync/health status
-    K8s-->>Argo: Synced/Healthy
-    Argo-->>Chart: ready
-    Chart-->>BS: success
-    BS-->>User: summary card (cluster, stages, access)
+    CLI->>BootSvc: Execute(cmd, args)
+    BootSvc->>ChartSvc: ValidateHelmValuesFile()
+    BootSvc->>ClusterSvc: CreateCluster(ctx, config)
+    ClusterSvc->>K3d: CreateCluster(ctx, config)
+    K3d->>K8s: provision cluster, wait ready
+    K3d-->>ClusterSvc: rest.Config
+    ClusterSvc-->>BootSvc: rest.Config
+    BootSvc->>ChartSvc: InstallChartsWithConfigContext(ctx, req)
+    ChartSvc->>ArgoCD: Install (helm upgrade --install)
+    ArgoCD->>K8s: deploy ArgoCD release
+    ChartSvc->>Git: CloneChartRepository(ref)
+    Git-->>ChartSvc: local chart path
+    ChartSvc->>ArgoCD: InstallAppOfAppsFromLocal
+    ArgoCD->>K8s: deploy app-of-apps
+    ChartSvc->>ArgoCD: WaitForApplications(ctx)
+    ArgoCD->>K8s: poll Application sync/health
+    K8s-->>ArgoCD: Synced/Healthy
+    ArgoCD-->>ChartSvc: ready
+    ChartSvc-->>BootSvc: success
+    BootSvc-->>User: summary card (cluster, stages, status/access hints)
 ```
 
-A second everyday flow is `openframe app status`, implemented in `cmd/app/status.go`. It resolves a `rest.Config` for the target kube-context (`resolveRestConfig`), builds an ArgoCD manager (`newArgoCDManager`) and a Kubernetes accessor (`k8s.NewAccessorForConfig`), then wires both into `appstatus.NewService`. `Service.Report` (in `internal/app/status/status.go`) aggregates three independent, best-effort sources — cluster health, the ArgoCD application list, and the admin password — into one `Report`, failing hard only if the application list itself cannot be read. The same `Service` backs three presentations: a single text/JSON/YAML report, a `--watch` polling loop (`watchStatus`), and the `--interactive` k9s-style TUI in `internal/app/status/tui/tui.go`.
-
-`openframe app uninstall` (`cmd/app/uninstall.go`, orchestrated by `internal/app/uninstall/uninstall.go`) follows a deliberately ordered teardown: delete the ArgoCD `Application` resources first (so ArgoCD is still running to cascade workload cleanup), then uninstall the `app-of-apps` and `argocd` Helm releases in that order, then clear any finalizers left on stuck `Application` CRs, and only then optionally delete the `argocd` namespace. The cluster itself is never deleted by this path.
+A second flow worth understanding is `openframe app status`, implemented in `cmd/app/status.go`: it builds a `rest.Config` for the target kube-context, wires an `argocd.Manager` and a `k8s.Accessor` into an `appstatus.Service`, then either renders a single `Report` (table output), re-renders it in place every three seconds (`--watch`), or hands it to the bubbletea-based interactive view in `internal/app/status/tui/tui.go` (`--interactive`). The `status.Service.Report` method (`internal/app/status/status.go`) treats cluster-health and admin-password lookups as best-effort — their errors are surfaced as `HealthErr` or swallowed — while a failure to list ArgoCD applications is the only hard error, so a namespace-scoped credential that can list apps but not nodes still gets a useful report instead of a false "cluster unreachable".
 
 ## Key Design Decisions
 
-- **Three abstractions, one executor.** Cluster provisioning, platform deployment, and prerequisite management are kept as separate domains (`internal/cluster/`, `internal/chart/`, `internal/prerequisites/`), but all of them shell out through the same `internal/shared/executor.CommandExecutor` interface. This keeps every external-tool interaction testable via `internal/shared/executor/mock.go` without duplicating process-invocation logic per domain.
-- **`client-go` over shelled-out `kubectl`.** The CLI uses `k8s.io/client-go` directly (`internal/k8s/`) for health checks, resource queries, and context resolution, rather than shelling out to `kubectl`, giving typed error handling and avoiding a `kubectl` dependency on the operator's machine.
-- **Provider interface unifies heterogeneous cluster backends.** `internal/cluster/provider/factory.go` selects among k3d (local, Docker-based), EKS, and GKE (cloud, Terraform-based) behind one `provider.Provider` interface, so `cluster.ClusterService` and the `cmd/cluster/` commands stay backend-agnostic.
-- **Pinned, exact Terraform module versions for cloud clusters.** Both `internal/cluster/providers/eks/templates/main.tf` and `internal/cluster/providers/gke/templates/main.tf` pin exact module versions rather than ranges. The EKS template's comments record that a floating `~> 21.0` constraint once resolved to a new minor version whose changed defaults broke cluster creation in three independent ways (no bootstrapped addons, an IMDS hop limit of 1, a gated `kubernetes_version` data source); version bumps are now deliberate, re-tested events.
-- **Checksum-verified, pinned downloads — never `curl | bash`.** `internal/shared/download/pins.go` pins exact versions and SHA256 digests for every tool the CLI downloads on the operator's behalf (k3d, helm, mkcert, terraform, infracost), and `internal/shared/download/verify.go` is the shared verification substrate every installer uses.
-- **Signed, verifiable self-update.** `openframe update` (`cmd/update/`, `internal/shared/selfupdate/`) checks GitHub Releases and verifies each downloaded binary's signature via Sigstore/cosign (`internal/shared/selfupdate/cosign.go`), anchored through TUF to the public-good Sigstore trust root, before replacing the running binary. `update rollback` reverts to the previously-installed version entirely offline, with no download.
-- **Exit-code fidelity for automation.** `main.go` distinguishes errors already shown to the user (the `AlreadyHandledError` sentinel, which suppresses a duplicate stderr print) from unexpected ones, and — via `exitCode()` — propagates a failed external command's real exit code instead of collapsing every failure to a generic `1`, so CI pipelines calling `openframe` can branch on the underlying tool's failure mode.
-- **WSL2 re-exec on Windows, not a native code path.** Rather than reimplementing cluster networking natively on Windows, `internal/shared/wsllauncher/launcher.go` forwards the native Windows binary into WSL2 (and auto-installs the Linux binary there) before any cluster command executes, reusing the same Linux-oriented k3d/Docker code path everywhere.
-- **Guarded destructive operations.** Commands that can destroy cluster-wide state — `app uninstall`, `cluster delete` — require either an interactive confirmation prompt or an explicit `--yes`/`--force` flag, and `cmd/app/app.go`'s `noPositionalArgs` helper rejects stray positional arguments so a command like `app status` or `app uninstall` cannot silently target the wrong cluster through a typo.
-- **Standalone binary, no internal consumers.** Per the organization's code graph (coverage: full), no other repository in the organization imports from or depends on `openframe-cli`, and it imports no other internally-published artifact. It is designed and distributed purely as an end-user binary (GitHub Releases, `go install`), not as a library for other services to embed.
+### Shelled-Out Commands Behind One Executor Interface
 
-## Runtime and External Dependencies
+Every external tool invocation — Docker, k3d, Helm, Terraform, gcloud, the AWS CLI — goes through the `executor.CommandExecutor` abstraction in `internal/shared/executor/executor.go`, with a mock implementation in `internal/shared/executor/mock.go`. This keeps every command in `cmd/` and `internal/` testable without actually invoking the underlying binaries.
 
-`go.mod` pins Go `1.26.0` with toolchain `1.26.5` — the module's own comment notes that Go `1.26.0`/`1.26.1` could crash intermittently on `windows-amd64` during GC stack scanning, and `1.26.5` is the toolchain that keeps shipped Windows binaries off that bug. Notable direct dependencies:
+### Verified, Pinned Tool Downloads
 
-| Dependency | Used for |
-|---|---|
-| `github.com/spf13/cobra` | Command routing and flag parsing across the entire `cmd/` tree |
-| `k8s.io/client-go`, `k8s.io/api`, `k8s.io/apimachinery` | Native Kubernetes API access, replacing shelled-out `kubectl` calls |
-| `github.com/pterm/pterm` | Terminal rendering: tables, spinners, boxes, themed status printers |
-| `github.com/charmbracelet/huh`, `github.com/charmbracelet/bubbletea` | Interactive prompts/wizards and the `app status --interactive` TUI |
-| `github.com/sigstore/sigstore-go` | Cosign keyless signature verification for self-update integrity |
-| `github.com/hashicorp/terraform-exec`, `github.com/hashicorp/terraform-json` | Driving Terraform for the EKS/GKE cluster providers |
-| `github.com/go-git/go-git/v5` | Cloning the app-of-apps chart repository |
-| `golang.org/x/mod` | Semantic version comparison for update/downgrade decisions |
-| `sigs.k8s.io/yaml` | JSON/YAML round-tripping for `--output json|yaml` command output |
+Binaries for k3d, Helm, mkcert, Terraform, and infracost are downloaded by the CLI itself (`internal/shared/download/pins.go`, `verify.go`), pinned to exact versions and checksum-verified before use — never via an unverified `curl | bash` pattern. Self-update integrity follows the same philosophy one layer up: `internal/shared/selfupdate/cosign.go` verifies releases with Sigstore/cosign keyless signatures before swapping the running binary, and `internal/shared/selfupdate/rollback.go` keeps an offline rollback path to the previous binary.
 
-At runtime — not as Go dependencies, but orchestrated through `internal/shared/executor.CommandExecutor` — the CLI also shells out to Docker, k3d, Helm, Terraform, gcloud, and the AWS CLI.
+### Mutually Exclusive Upgrade Modes
 
-## Hardware Requirements
+`openframe app upgrade` (`cmd/app/upgrade.go`) deliberately splits into two modes that cannot be combined: `--ref` re-deploys the app-of-apps at a new git ref (Mode 1, via `runUpgradeChangeRef`), while the default or `--sync` forces ArgoCD to refresh and re-sync the *current* ref (Mode 2, via `runUpgradeForceSync`). The command rejects `--ref` and `--sync` together rather than silently picking one, because silently preferring `--sync` previously force-synced the current ref and discarded an explicit `--ref` — leaving the user believing a new version had been deployed when it had not.
 
-| Resource | Minimum | Recommended |
-|---|---|---|
-| RAM | 24 GB | 32 GB |
-| CPU Cores | 6 | 12 |
-| Disk Space | 50 GB | 100 GB |
+### Change-Ref Upgrades Never Touch Existing Values
 
-## Where to Go Next
+`runUpgradeChangeRef` sets `req.RequireExistingValues = true` before calling `services.InstallChartsWithConfigContext`. An upgrade must never run against an empty values map: Helm would otherwise replace the release's values with chart defaults, wiping registry credentials and ingress settings. Fresh installs, by contrast, are allowed to fall back to defaults with a warning.
 
-For prerequisites and first-run setup, see `../../getting-started/introduction.md`, `../../getting-started/prerequisites.md`, and `../../getting-started/quick-start.md`. Task-specific walkthroughs are available for creating a cluster (`../../getting-started/how-to/create-a-new-kubernetes-cluster-with-openframe-cli.md`), installing the platform (`../../getting-started/how-to/install-the-openframe-platform-onto-a-cluster.md`), checking cluster/app status (`../../getting-started/how-to/check-the-status-of-your-openframe-cluster-and-apps.md`), upgrading (`../../getting-started/how-to/upgrade-openframe-cli-and-its-installed-apps.md`), and uninstalling (`../../getting-started/how-to/uninstall-openframe-and-delete-a-cluster.md`). For contribution workflow and local development, see `../README.md`, `../setup/environment.md`, and `../setup/local-development.md`.
+### Exit-Code Fidelity for Automation
+
+`main.go`'s `exitCode` function unwraps an `executor.CommandError` and propagates the underlying external command's real exit code (when it is a valid, non-zero Unix code) instead of collapsing every failure to a generic `1`. Combined with `--output json|yaml` support on most read commands and `--non-interactive` to skip every prompt, this makes the CLI scriptable in CI pipelines rather than only usable interactively.
+
+### Errors Are Rendered Once, Not Twice
+
+Commands that have already shown an error to the user wrap it in `sharederrors.AlreadyHandledError` (see `internal/shared/errors/`). `main.go` checks for this sentinel via `errors.As` and skips re-printing it, printing only genuinely unhandled errors — so a user never sees the same failure twice in different formats.
+
+### Explicit Targeting Over Ambient Kube-Context
+
+App-group commands reject stray positional arguments (`noPositionalArgs` in `cmd/app/app.go`) and require `--context` to target a specific cluster explicitly. Without this, a command like `app status my-eks` would silently run against whatever the current kube-context happened to be — destructively so for `app uninstall`.
+
+### Terraform Module Pins Are Exact, Not Ranges
+
+Both cloud providers' Terraform templates (`internal/cluster/providers/eks/templates/main.tf`, `internal/cluster/providers/gke/templates/main.tf`) pin third-party module versions exactly (for example the EKS module at `21.24.1`, the GKE module at `~> 44.0` for the private-cluster submodule but with carefully chosen defaults) rather than using a floating range. A floating EKS module range once resolved to a new minor whose changed defaults broke cluster creation in three independent ways (no bootstrapped addons, an IMDS hop limit that cut off the EBS CSI driver, and a gated Kubernetes-version data source). Related to this, both templates install project-scoped add-ons (vpc-cni, kube-proxy, coredns, the AWS EBS CSI driver) and networking (NAT gateways, private nodes) as part of the CLI-owned workspace, but deliberately leave project-level API toggles unmanaged in the GKE case — multiple cluster workspaces in a shared project must not fight over the same project-level resource.
+
+### Safe-Order Platform Uninstall
+
+`internal/app/uninstall/uninstall.go` removes a platform in a fixed sequence: delete ArgoCD Applications first (so ArgoCD is still running to cascade workload cleanup), then uninstall the Helm releases in dependency order (`app-of-apps` before `argocd` itself, since the app-of-apps release owns the child Applications), then strip any leftover finalizers, and only then optionally delete the `argocd` namespace. The cluster itself is never deleted by this path — that is a separate `cluster delete` operation.
+
+## Cross-Repository Relationship
+
+This repository provisions infrastructure and installs a platform whose actual application code it does not contain. The Helm charts, app-of-apps manifests, and backend/frontend services that `openframe app install` deploys live in [`flamingo-stack/openframe-oss-tenant`](https://github.com/flamingo-stack/openframe-oss-tenant), cloned at install/upgrade time via `internal/chart/providers/git/`. Any change to that platform's structure should be made and documented in that repository directly; this CLI only orchestrates its deployment lifecycle.
+
+For CLI command usage and cluster bootstrap mechanics beyond this architectural overview, see the OpenFrame ecosystem details captured by the documentation pipeline's repository graph, summarized under the "Dependencies" concerns in this document.

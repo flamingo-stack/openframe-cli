@@ -4,9 +4,9 @@ This directory contains Mermaid diagrams generated from architecture analysis.
 
 ## Diagrams
 
-- **[Architecture Diagram](./architecture-diagram.mmd)** - `.mmd` file
-- **[Component Relationships](./component-relationships.mmd)** - `.mmd` file
-- **[Bootstrap Sequence](./bootstrap-sequence.mmd)** - `.mmd` file
+- **[Architecture Diagram](./Architecture-Diagram.mmd)** - `.mmd` file
+- **[Component Relationships](./Component-Relationships.mmd)** - `.mmd` file
+- **[Bootstrap Sequence Diagram](./Bootstrap-Sequence-Diagram.mmd)** - `.mmd` file
 
 ## Viewing Diagrams
 
