@@ -1,0 +1,71 @@
+flowchart LR
+    subgraph cmd["cmd/"]
+        CmdRoot[root.go]
+        CmdBootstrap[bootstrap]
+        CmdCluster[cluster]
+        CmdApp[app]
+        CmdPrereq[prerequisites]
+        CmdUpdate[update]
+    end
+
+    subgraph internalCluster["internal/cluster"]
+        ClusterService[ClusterService]
+        ClusterProvider[provider.New]
+        ClusterDiscovery[discovery]
+    end
+
+    subgraph internalChart["internal/chart"]
+        ChartService[ChartService]
+        ArgoCDProvider[argocd.Manager]
+        HelmProvider[helm.HelmManager]
+        GitRepo[git.Repository]
+    end
+
+    subgraph internalApp["internal/app"]
+        AppStatusSvc[status.Service]
+        AppUninstall[uninstall.Service]
+    end
+
+    subgraph internalShared["internal/shared"]
+        Executor[executor.CommandExecutor]
+        Errors[errors.ErrorHandler]
+        UIShared[ui]
+        SelfUpdate[selfupdate.Updater]
+        Download[download.Downloader]
+    end
+
+    subgraph internalK8s["internal/k8s"]
+        K8sAccessor[Accessor]
+        K8sContexts[contexts/restconfig]
+    end
+
+    CmdBootstrap --> ClusterService
+    CmdBootstrap --> ChartService
+    CmdCluster --> ClusterService
+    CmdApp --> ChartService
+    CmdApp --> AppStatusSvc
+    CmdApp --> AppUninstall
+    CmdPrereq --> internalCluster
+    CmdUpdate --> SelfUpdate
+
+    ClusterService --> ClusterProvider
+    ClusterService --> ClusterDiscovery
+    ClusterService --> Executor
+
+    ChartService --> ArgoCDProvider
+    ChartService --> HelmProvider
+    ChartService --> GitRepo
+    ChartService --> K8sContexts
+
+    AppStatusSvc --> ArgoCDProvider
+    AppStatusSvc --> K8sAccessor
+    AppUninstall --> ArgoCDProvider
+    AppUninstall --> HelmProvider
+
+    ArgoCDProvider --> K8sContexts
+    HelmProvider --> K8sContexts
+    ClusterProvider --> Executor
+
+    CmdRoot --> Errors
+    CmdRoot --> UIShared
+    SelfUpdate --> Download
